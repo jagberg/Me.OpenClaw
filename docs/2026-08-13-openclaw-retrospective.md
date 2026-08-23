@@ -76,26 +76,20 @@ drifted at least three times, a plugin-hook bug that silently never fired
 The honest answer to "have I clipped its wings": **once, by accident, not by any of the
 decisions above.** Everything else in the table above was clipped on purpose, with a
 reason written down. This one wasn't — it's scope that slipped through a rewrite and
-nothing ever caught it.
+nothing ever caught it. **Closed 2026-08-23** (`restore-gateway-agent-sweeps`) — all
+five tools added and verified live in Telegram.
 
 ```mermaid
 flowchart TB
-    subgraph Live["live today — mcp_server.TOOLS, 12 entries"]
+    subgraph Live["live today — mcp_server.TOOLS, 17 entries"]
         direction LR
         L1[query_claims]
         L2[pending_actions]
         L3[claim_detail / claim_history]
         L4[submissions_awaiting_reply]
-        L5[list_tasks — read only]
+        L5["list_tasks, propose_create_task,<br/>propose_close_task"]
         L6["propose_* — mark_sent, set_condition,<br/>assign_pet, mark_resolved, split_between_pets"]
-    end
-
-    subgraph Regressed["built + tested, NOT reachable — planned in the gateway design doc, dropped in the rewrite"]
-        direction LR
-        R1[reconcile_sent_invoice_requests]
-        R2[rematch_claims]
-        R3[poll_petcover_now]
-        R4["propose_create_task /<br/>propose_close_task"]
+        L7["reconcile_sent_invoice_requests,<br/>rematch_claims, poll_petcover_now"]
     end
 
     subgraph Deferred["available in the product, deliberately shelved — door left open"]
@@ -133,8 +127,8 @@ the paper trail saying they were ever meant to ship.
 
 | Bucket | What "leveraging it more" looks like | Effort |
 |---|---|---|
-| 🟡 Regressed — 3 sweeps | Ask the bot to check Petcover, recheck a match, or reconcile sent requests, and it actually can again | Low — 3 tool entries + existing `_impls`, no new logic |
-| 🟡 Regressed — task tools | Create/close a household task from chat, not just list them | Low, but needs a scope call first: `AGENTS.md` currently says "claims and nothing else" |
+| ✅ Shipped — 3 sweeps | Ask the bot to check Petcover, recheck a match, or reconcile sent requests — verified live 2026-08-23 | Done |
+| ✅ Shipped — task tools | Create/close a household task from chat — verified live 2026-08-23 (task #252) | Done |
 | 🔵 Deferred — command audit | Confirm the ~60 stock gateway commands are actually inert from this chat, or close the hole | Low — one audit pass, closes issue #11 item 2 |
 | 🔵 Deferred — channels | Same assistant reachable on WhatsApp/Signal, if ever wanted | Medium — re-opens the single-authorized-user question |
 

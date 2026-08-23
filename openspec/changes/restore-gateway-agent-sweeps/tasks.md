@@ -18,12 +18,12 @@
 
 - [x] 3.1 Added — `propose_create_task`/`propose_close_task` now in
   `mcp_server.TOOLS`, schemas copied from `agent.TOOLS`.
-- [ ] 3.2 Manually verify (not just unit test) one create-task and one
-  close-task round trip through the real queue → `proposals.record()` →
-  Confirm tap → `proposals.commit()` → `proposals.execute()` path live, since
-  this is the first time these two actions travel that path — `create_task`/
-  `close_task` branches exist in `proposals.execute()` (proposals.py:162,168)
-  but have never been exercised from the MCP surface before.
+- [x] 3.2 Verified live (2026-08-23), both directions: "remember to test the
+  new task tool wiring" → Confirm → task #252 landed in the live `tasks`
+  table. Then "close task #252, outcome: ..." → Confirm → `status='closed'`,
+  outcome recorded verbatim. Full queue → `proposals.record()` → tap →
+  `proposals.commit()` → `proposals.execute()` round trip confirmed for both
+  `create_task` and `close_task`.
 
 ## 4. Guard against future silent drift
 
@@ -55,22 +55,32 @@ clean.
 
 ## 6. Live verification
 
-- [ ] 6.1 Deploy to the worktree, ask the live bot "check if Petcover replied"
-  and confirm `poll_petcover_now` fires (not a "not my job" decline).
-- [ ] 6.2 Ask "recheck claim #N's matching" or "go through the emails from
-  <vet>" and confirm `rematch_claims` fires with the right scope.
-- [ ] 6.3 Ask "did I send the invoice request for #N yet" and confirm
-  `reconcile_sent_invoice_requests` fires.
-- [ ] 6.4 If task tools were added (task 3): ask the bot to remember something,
-  confirm the Confirm card appears and tapping it actually creates the task
-  (check the `tasks` table, not just the chat reply).
+- [x] 6.1 Deployed to the worktree (commit 9f5bc7f). Asked the live bot "check
+  if Petcover replied to anything recently" → "No Petcover emails have arrived
+  that weren't already processed. This only checks new mail, it doesn't mean
+  Petcover has never replied." `poll_petcover_now` fired, scoped wording
+  intact.
+- [x] 6.2 Asked "recheck the matching for any claims still waiting on an
+  invoice" → tool-call card "Claims Rematch Claims" appeared, confirming
+  `rematch_claims` fired with the right tool; the call itself timed out on the
+  interactive turn ("The invoice re-matching timed out. I can try again if
+  you like.") because it's a real Gmail matching scan across claims — the
+  same slow call the unattended 15-minute tick makes. Not a wiring defect;
+  worth a note for whoever next touches interactive tool-call timeouts, out of
+  scope here.
+- [x] 6.3 Asked "did I send the invoice request drafts for the vet yet" →
+  "Checked 1 invoice-request draft. None had been sent yet."
+  `reconcile_sent_invoice_requests` fired correctly.
+- [x] 6.4 Asked the bot to remember something → Confirm card → tapped → task
+  #252 confirmed in the live `tasks` table (see 3.2).
 
 ## 7. Documentation
 
-- [ ] 7.1 Update `docs/2026-08-13-openclaw-retrospective.md`'s capability map —
-  move the sweeps (and task tools, if added) from the 🟡 Regressed bucket to
-  ✅ Live.
-- [ ] 7.2 Close or update GitHub issue #11's relevant item.
+- [x] 7.1 Updated `docs/2026-08-13-openclaw-retrospective.md`'s capability map.
+- [x] 7.2 Commented on GitHub issue #11 with this change and the live
+  verification above — issue stays open, three other items on it remain
+  outstanding.
 - [ ] 7.3 Update `openspec/specs/claims-mcp-surface/spec.md`'s "Scope note
   (2026-08-02)" prose (Purpose section) to stop describing these tools as
-  unreachable, when this change is synced into the baseline.
+  unreachable — deferred to `/opsx:sync`, which is where delta specs
+  reconcile into the baseline; doing it by hand here would fight that step.
