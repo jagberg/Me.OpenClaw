@@ -128,6 +128,29 @@ TOOLS = [
         "Justin's non-claim tasks (household admin, follow-ups).",
         {"status": {"type": "string", "description": "open or closed"}},
     ),
+    # --- sweeps: act directly, no proposal gate. ADR-0016's one carve-out to
+    # "the agent cannot touch mail" — idempotent, read + drafts only, safe
+    # under at-least-once replay because each is the identical call the
+    # unattended 15-minute tick already makes. Planned in openclaw-gateway-core's
+    # design doc (D4) and never wired in until restore-gateway-agent-sweeps.
+    _tool(
+        "reconcile_sent_invoice_requests",
+        "Emails to the VET asking for a missing invoice: check Gmail for those drafts Justin has "
+        "since sent. NOT for questions about claims sent to Petcover.",
+        {},
+    ),
+    _tool(
+        "rematch_claims",
+        "Re-run invoice matching now for claims still awaiting an invoice, "
+        "optionally just one vet's or one claim. Use for 'go through the emails from <vet>'.",
+        {"merchant": _MERCHANT, "claim_id": {"type": "integer"}},
+    ),
+    _tool(
+        "poll_petcover_now",
+        "Pick up NEW Petcover replies now and report which claims changed. "
+        "Sees only mail not processed before — never report 'nothing new' as 'no reply exists'.",
+        {},
+    ),
     # --- proposals: these change nothing. Each records a pending row and sends
     # Justin a Confirm button; the write happens on the tap, in `proposals.commit`,
     # which nothing in this file can reach. Every one takes an explicit claim id
@@ -183,6 +206,22 @@ TOOLS = [
             },
         },
         required=["claim_id", "pets_and_amounts"],
+    ),
+    _tool(
+        "propose_create_task",
+        "PROPOSE saving a non-claim task Justin wants remembered. Queues a confirmation.",
+        {"description": {"type": "string", "description": "the task, in his words"}},
+        required=["description"],
+    ),
+    _tool(
+        "propose_close_task",
+        "PROPOSE closing a task with what actually happened. Queues a "
+        "confirmation; never invent the outcome.",
+        {
+            "task_id": {"type": "integer"},
+            "outcome": {"type": "string", "description": "what happened, supplied by Justin"},
+        },
+        required=["task_id", "outcome"],
     ),
 ]
 

@@ -6377,7 +6377,6 @@ def test_mcp_inventory_has_no_dangerous_tool():
     for dangerous in ("read_file", "search_mail", "get_secret", "run_shell", "send_draft"):
         assert scan([dangerous]), f"the tripwire does not fire on {dangerous!r}"
     assert not scan(["query_claims", "turn_context"]), "the tripwire fires on a safe name"
-
     assert not scan(mcp_server.TOOL_NAMES), scan(mcp_server.TOOL_NAMES)
 
     # Proposals ARE reachable here as of section 3, and that is not a hole: a
@@ -6416,6 +6415,78 @@ def test_mcp_inventory_has_no_dangerous_tool():
         proposals.commit, proposals.execute = real_commit, real_execute
 
 
+# restore-gateway-agent-sweeps: three sweeps planned in ADR-0016 and restated as
+# a requirement in openclaw-gateway-core's design doc (D4) were implemented and
+# tested but never added to mcp_server.TOOLS — no test could catch it, because
+# "enumerable, no wildcard, bounded budget" are all satisfied by an inventory
+# that simply omits a tool. This is the named, intended list that closes that
+# gap (claims-mcp-surface's "checked against a named, intended list" requirement).
+EXPECTED_MCP_TOOL_NAMES = (
+    "turn_context",
+    "query_claims",
+    "pending_actions",
+    "claim_detail",
+    "claim_history",
+    "submissions_awaiting_reply",
+    "list_tasks",
+    "reconcile_sent_invoice_requests",
+    "rematch_claims",
+    "poll_petcover_now",
+    "propose_mark_sent",
+    "propose_set_condition",
+    "propose_assign_pet",
+    "propose_mark_resolved",
+    "propose_split_between_pets",
+    "propose_create_task",
+    "propose_close_task",
+)
+
+
+def test_mcp_tool_inventory_matches_declared_names():
+    """The mechanical guard restore-gateway-agent-sweeps adds. A tool present in
+    `agent._build_impls` but absent from `mcp_server.TOOL_NAMES` used to pass
+    every other check in this file — this is the one that would have failed the
+    day the sweeps were dropped."""
+    from openclaw import mcp_server
+
+    live = tuple(mcp_server.TOOL_NAMES)
+    missing = [n for n in EXPECTED_MCP_TOOL_NAMES if n not in live]
+    unplanned = [n for n in live if n not in EXPECTED_MCP_TOOL_NAMES]
+    assert not missing, f"planned tool(s) missing from the live inventory: {missing}"
+    assert not unplanned, (
+        f"tool(s) in the live inventory not on the intended list: {unplanned} "
+        "— update EXPECTED_MCP_TOOL_NAMES deliberately if this addition is intended"
+    )
+
+
+def test_mcp_poll_petcover_now_reachable_through_the_live_surface():
+    """The name check above proves the tool is *listed*; this proves it's
+    *callable*. `test_agent_poll_petcover_now_reports_scope_not_absence` only
+    ever exercised `agent._build_impls` directly — that would still pass even
+    if `mcp_server.TOOLS` never mentioned the tool, which is exactly how this
+    gap survived undetected. This calls it the way the gateway's agent
+    actually does: through `dispatch()`."""
+    from openclaw import mcp_server, pipeline
+
+    _fresh_db()
+    original = pipeline.poll_petcover_status
+    try:
+        pipeline.poll_petcover_status = lambda: {"checked": 0, "events": 0, "claims_changed": []}
+        out = mcp_server.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "poll_petcover_now", "arguments": {}},
+            }
+        )
+        assert out["result"]["isError"] is False, out
+        text = out["result"]["content"][0]["text"]
+        assert "NEW" in text, "must scope the claim to new mail, same as the direct-call test"
+    finally:
+        pipeline.poll_petcover_status = original
+
+
 def test_mcp_inventory_is_enumerated_and_within_its_token_budget():
     """2.2 / 19a.3 — every schema here ships in EVERY agent turn. A trimmed turn
     is 3,865 tokens against Groq's 12,000 TPM, so the inventory has a real
@@ -6435,13 +6506,19 @@ def test_mcp_inventory_is_enumerated_and_within_its_token_budget():
     # Raised 2026-08-02 when section 3 added the five propose_* tools, which is
     # the mechanism working as designed: 12 tools / 4,660 chars measured, so 13
     # and 5,200. Still ~1,165 tokens at the usual 4 chars/token, against the
-    # ~8,100 of headroom measured after the 17.8/17.10 cuts. Raise these only
-    # after re-measuring a real turn, never ahead of the need.
-    assert len(mcp_server.TOOLS) <= 13, (
+    # ~8,100 of headroom measured after the 17.8/17.10 cuts.
+    #
+    # Raised again 2026-08-22 (restore-gateway-agent-sweeps): the three
+    # ADR-0016 sweeps and the two task-management propose_* tools were
+    # implemented and tested from day one but never wired into this inventory
+    # — 17 tools / 6,234 chars measured, so 18 and 6,900. Still ~1,559 tokens,
+    # comfortably inside the ~8,100 headroom. Raise these only after
+    # re-measuring a real turn, never ahead of the need.
+    assert len(mcp_server.TOOLS) <= 18, (
         f"{len(mcp_server.TOOLS)} tools — re-measure the turn before raising this"
     )
     schema_chars = len(_json.dumps(mcp_server.TOOLS))
-    assert schema_chars <= 5200, f"tool schemas are {schema_chars} chars; they ship on every turn"
+    assert schema_chars <= 6900, f"tool schemas are {schema_chars} chars; they ship on every turn"
     for tool in mcp_server.TOOLS:
         assert tool["name"] and tool["description"] and "inputSchema" in tool, tool
 
@@ -6480,11 +6557,16 @@ def test_mcp_speaks_enough_of_the_protocol_to_be_probed():
         "claim_history",
         "submissions_awaiting_reply",
         "list_tasks",
+        "reconcile_sent_invoice_requests",
+        "rematch_claims",
+        "poll_petcover_now",
         "propose_mark_sent",
         "propose_set_condition",
         "propose_assign_pet",
         "propose_mark_resolved",
         "propose_split_between_pets",
+        "propose_create_task",
+        "propose_close_task",
     ], served
     # A client reads the schemas off this response, never off TOOLS.
     assert all(
@@ -6846,14 +6928,28 @@ def test_the_mcp_surface_refuses_a_split_with_no_amounts_rather_than_writing_zer
 def test_every_mutating_tool_takes_an_explicit_claim_id():
     """3.5 — with no way to name the claim under discussion, the model
     fabricated argument values out of the tool schemas' own description strings
-    (live, 2026-07-27). No tool may be targetable only by pet or reference."""
+    (live, 2026-07-27). No CLAIM-targeting tool may be targetable only by pet or
+    reference.
+
+    `propose_create_task`/`propose_close_task` (restore-gateway-agent-sweeps)
+    are exempt by name, not by pattern-matching `propose_`: they mutate a task,
+    not a claim, so there is no claim to fabricate. `propose_close_task` has
+    the equivalent guard on `task_id` instead — asserted separately below."""
     from openclaw import mcp_server
 
-    mutating = [t for t in mcp_server.TOOLS if t["name"].startswith("propose_")]
+    TASK_TOOLS = {"propose_create_task", "propose_close_task"}
+    mutating = [
+        t
+        for t in mcp_server.TOOLS
+        if t["name"].startswith("propose_") and t["name"] not in TASK_TOOLS
+    ]
     assert mutating, "no proposal tools to check"
     for tool in mutating:
         assert "claim_id" in tool["inputSchema"]["properties"], tool["name"]
         assert tool["inputSchema"]["properties"]["claim_id"]["type"] == "integer", tool["name"]
+
+    close_task = next(t for t in mcp_server.TOOLS if t["name"] == "propose_close_task")
+    assert close_task["inputSchema"]["properties"]["task_id"]["type"] == "integer", close_task
     # And the claim under discussion is available to the turn without one:
     # turn_context carries today's date and the pets, and the message log
     # carries what he actually typed.
@@ -9136,8 +9232,8 @@ def test_clarification_reply_exact_match_resolves_like_acceptable():
                 "SELECT gmail_thread_id FROM clarification_batches"
             ).fetchone()[0]
 
-        llm.extract = (
-            lambda *a, **k: '{"claims": [{"identifier": "DC1-9", "confirmed_amount": 130.97}]}'
+        llm.extract = lambda *a, **k: (
+            '{"claims": [{"identifier": "DC1-9", "confirmed_amount": 130.97}]}'
         )
         claim_status.process_clarification_reply(
             "reply-1", thread_id, "Confirmed: DC1-9 Sr 1 assessed at $130.97."
@@ -9188,8 +9284,8 @@ def test_clarification_reply_no_match_resurfaces_the_card_with_the_figure():
                 "SELECT gmail_thread_id FROM clarification_batches"
             ).fetchone()[0]
 
-        llm.extract = (
-            lambda *a, **k: '{"claims": [{"identifier": "DC1-9", "confirmed_amount": 999.00}]}'
+        llm.extract = lambda *a, **k: (
+            '{"claims": [{"identifier": "DC1-9", "confirmed_amount": 999.00}]}'
         )
         claim_status.process_clarification_reply("reply-2", thread_id, "text")
 
@@ -9258,8 +9354,8 @@ def test_clarification_reply_partial_batch_resolves_only_the_addressed_claim():
             ).fetchone()[0]
 
         # Only c1's figure is confirmed — c2 is not addressed at all.
-        llm.extract = (
-            lambda *a, **k: '{"claims": [{"identifier": "DC1-9", "confirmed_amount": 130.97}]}'
+        llm.extract = lambda *a, **k: (
+            '{"claims": [{"identifier": "DC1-9", "confirmed_amount": 130.97}]}'
         )
         claim_status.process_clarification_reply("reply-3", thread_id, "text")
 
