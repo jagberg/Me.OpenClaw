@@ -408,6 +408,8 @@ def _build_impls(proposals: list, user_text: str = "") -> dict:
             )
         for item in detail["items"][:10]:
             lines.append(f"  - {item.get('description', 'item')} {item.get('amount', '')}")
+        if detail["invoice_note"]:
+            lines.append(f"invoice note: {detail['invoice_note']}")
         if detail["flag"]:
             lines.append(f"FLAG: {detail['flag']}")
         for e in detail["events"]:
@@ -415,6 +417,29 @@ def _build_impls(proposals: list, user_text: str = "") -> dict:
                 f"{k}=${v}" for k, v in e.items() if k.endswith("_amount") or k.endswith("_stated")
             )
             lines.append(f"  {e['at'][:10]} {e['event_type']}{' ' + figures if figures else ''}")
+        return "\n".join(lines)
+
+    def charge_breakdown(claim_id):
+        """Reconciles a claim's bank charge against every claim sharing it —
+        the sibling-pet arithmetic that used to need raw SQL (claim #19)."""
+        detail = claim_status.charge_breakdown(int(claim_id))
+        if detail is None:
+            return f"No claim #{claim_id} found."
+        lines = [
+            f"charge: {detail['charge_date']} ${detail['charge_amount']:.2f} at {detail['merchant']}"
+        ]
+        for c in detail["claims"]:
+            who = c["pet_name"] or "unassigned"
+            amount = f"${c['claimable_amount']:.2f}" if c["recorded"] else "not recorded"
+            lines.append(f"  #{c['claim_id']} {who}: claimable {amount}")
+        if detail["truncated"]:
+            lines.append(
+                f"  (more than {len(detail['claims'])} claims share this charge — truncated)"
+            )
+        if detail["reconciled"]:
+            lines.append("Reconciled: claimable amounts account for the full charge.")
+        else:
+            lines.append(f"Gap: ${detail['gap']:.2f} unaccounted for against the charge.")
         return "\n".join(lines)
 
     def list_tasks(status=None):
@@ -591,6 +616,7 @@ def _build_impls(proposals: list, user_text: str = "") -> dict:
         "poll_petcover_now": poll_petcover_now,
         "submissions_awaiting_reply": submissions_awaiting_reply,
         "claim_detail": claim_detail,
+        "charge_breakdown": charge_breakdown,
         "claim_history": claim_history,
         "list_tasks": list_tasks,
         "propose_split_between_pets": propose_split_between_pets,
@@ -678,6 +704,14 @@ TOOLS = [
         "claim_detail",
         "One claim in full by id: invoice items, claimable, flag, and every reply "
         "with its dollar figures. Use for 'why is claim #N like this'.",
+        {"claim_id": {"type": "integer"}},
+        required=["claim_id"],
+    ),
+    _fn(
+        "charge_breakdown",
+        "Reconciles a claim's bank charge against every claim sharing it (siblings on the same "
+        "charge, e.g. one visit split across pets) and states any dollar gap. Use for 'where did "
+        "this charge amount come from' or 'does this claim's total add up'.",
         {"claim_id": {"type": "integer"}},
         required=["claim_id"],
     ),

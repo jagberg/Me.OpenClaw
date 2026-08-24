@@ -114,6 +114,14 @@ TOOLS = [
         required=["claim_id"],
     ),
     _tool(
+        "charge_breakdown",
+        "Reconciles a claim's bank charge against every claim sharing it (siblings on the same "
+        "charge, e.g. one visit split across pets) and states any dollar gap. Use for 'where did "
+        "this charge amount come from' or 'does this claim's total add up'.",
+        {"claim_id": {"type": "integer"}},
+        required=["claim_id"],
+    ),
+    _tool(
         "claim_history",
         "A claim's Petcover reply/status-event history, found by pet and/or reference.",
         {"pet": _PET, "reference": _REF},

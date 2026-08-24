@@ -6426,6 +6426,7 @@ EXPECTED_MCP_TOOL_NAMES = (
     "query_claims",
     "pending_actions",
     "claim_detail",
+    "charge_breakdown",
     "claim_history",
     "submissions_awaiting_reply",
     "list_tasks",
@@ -6487,6 +6488,41 @@ def test_mcp_poll_petcover_now_reachable_through_the_live_surface():
         pipeline.poll_petcover_status = original
 
 
+def test_mcp_charge_breakdown_reachable_through_the_live_surface():
+    """Same shape as the poll_petcover_now guard above: proves charge_breakdown
+    is reachable through `dispatch()`, not just through `agent._build_impls`."""
+    import json as _json
+
+    from openclaw import mcp_server
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO bank_transactions (date, amount, merchant, created_at) "
+            "VALUES ('2025-09-11', -177.50, 'KINGS VET', ?)",
+            (now,),
+        )
+        txn_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        claim_id = conn.execute(
+            "INSERT INTO vet_claims (transaction_id, pet_id, status, invoice_data, "
+            "created_at, updated_at) VALUES (?, NULL, 'sent', ?, ?, ?)",
+            (txn_id, _json.dumps({"amount": 35.0, "claimable_amount": 35.0}), now, now),
+        ).lastrowid
+
+    out = mcp_server.dispatch(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "charge_breakdown", "arguments": {"claim_id": claim_id}},
+        }
+    )
+    assert out["result"]["isError"] is False, out
+    text = out["result"]["content"][0]["text"]
+    assert "177.50" in text and "Gap" in text, text
+
+
 def test_mcp_inventory_is_enumerated_and_within_its_token_budget():
     """2.2 / 19a.3 — every schema here ships in EVERY agent turn. A trimmed turn
     is 3,865 tokens against Groq's 12,000 TPM, so the inventory has a real
@@ -6514,6 +6550,11 @@ def test_mcp_inventory_is_enumerated_and_within_its_token_budget():
     # — 17 tools / 6,234 chars measured, so 18 and 6,900. Still ~1,559 tokens,
     # comfortably inside the ~8,100 headroom. Raise these only after
     # re-measuring a real turn, never ahead of the need.
+    #
+    # 2026-08-24 (claim-reconciliation-tools): charge_breakdown added, landing
+    # right at the prior ceiling as design.md's risk note expected — 18 tools /
+    # 6,633 chars measured, still under the 18/6,900 ceiling with no raise
+    # needed.
     assert len(mcp_server.TOOLS) <= 18, (
         f"{len(mcp_server.TOOLS)} tools — re-measure the turn before raising this"
     )
@@ -6554,6 +6595,7 @@ def test_mcp_speaks_enough_of_the_protocol_to_be_probed():
         "query_claims",
         "pending_actions",
         "claim_detail",
+        "charge_breakdown",
         "claim_history",
         "submissions_awaiting_reply",
         "list_tasks",
@@ -8746,6 +8788,129 @@ def test_the_accessor_tells_a_recorded_zero_from_an_absent_key():
     assert claim_status.claimable_subtotal(_json.dumps({"amount": 580.74})) == (None, False)
     assert claim_status.claimable_subtotal(None) == (None, False)
     assert claim_status.claimable_subtotal("") == (None, False)
+
+
+def test_charge_breakdown_reconciles_a_shared_charge_like_claim_19():
+    """claim #19's real shape: a $177.50 Kings Vet charge split into a $35
+    claim (Aari) and a $142.50 sibling (Echo), both claimable amounts
+    recorded, nothing unaccounted for."""
+    import json as _json
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO bank_transactions (date, amount, merchant, created_at) "
+            "VALUES ('2025-09-11', -177.50, 'KINGS VET', ?)",
+            (now,),
+        )
+        txn_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        aari_id = _aari(conn)
+        claim_19 = conn.execute(
+            "INSERT INTO vet_claims (transaction_id, pet_id, status, invoice_data, "
+            "created_at, updated_at) VALUES (?, ?, 'sent', ?, ?, ?)",
+            (
+                txn_id,
+                aari_id,
+                _json.dumps(
+                    {
+                        "amount": 35.0,
+                        "claimable_amount": 35.0,
+                        "services": "Previcox 57mg 60s (Aari portion split from combined "
+                        "177.50 charge; 142.50 was Echo vaccination, excluded)",
+                    }
+                ),
+                now,
+                now,
+            ),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO vet_claims (transaction_id, pet_id, status, invoice_data, "
+            "created_at, updated_at) VALUES (?, NULL, 'sent', ?, ?, ?)",
+            (txn_id, _json.dumps({"amount": 142.50, "claimable_amount": 142.50}), now, now),
+        )
+
+    result = claim_status.charge_breakdown(claim_19)
+    assert result["charge_amount"] == 177.50
+    assert result["gap"] == 0.0
+    assert result["reconciled"] is True
+    assert len(result["claims"]) == 2
+    assert all(c["recorded"] for c in result["claims"])
+
+    assert claim_status.charge_breakdown(999999) is None
+
+
+def test_charge_breakdown_names_an_unrecorded_sibling_and_a_genuine_gap():
+    import json as _json
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO bank_transactions (date, amount, merchant, created_at) "
+            "VALUES ('2025-09-11', -200.00, 'KINGS VET', ?)",
+            (now,),
+        )
+        txn_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        claim_id = conn.execute(
+            "INSERT INTO vet_claims (transaction_id, pet_id, status, invoice_data, "
+            "created_at, updated_at) VALUES (?, NULL, 'sent', ?, ?, ?)",
+            (txn_id, _json.dumps({"amount": 50.0, "claimable_amount": 50.0}), now, now),
+        ).lastrowid
+        # Sibling with no invoice_data at all — claimable amount never recorded.
+        conn.execute(
+            "INSERT INTO vet_claims (transaction_id, pet_id, status, invoice_data, "
+            "created_at, updated_at) VALUES (?, NULL, 'matched', NULL, ?, ?)",
+            (txn_id, now, now),
+        )
+
+    result = claim_status.charge_breakdown(claim_id)
+    assert result["gap"] == 150.0
+    assert result["reconciled"] is False
+    recorded_flags = {c["recorded"] for c in result["claims"]}
+    assert recorded_flags == {True, False}
+    unrecorded = next(c for c in result["claims"] if not c["recorded"])
+    assert unrecorded["claimable_amount"] is None
+
+
+def test_claim_detail_surfaces_a_free_text_invoice_note_with_no_items_key():
+    """claim #19's shape: no structured `items` array, only a free-text
+    `services` string — the only place its split explanation lived, invisible
+    to the renderer until this fallback existed."""
+    import json as _json
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        aari_id = _aari(conn)
+        claim_id = _insert_claim(
+            conn,
+            aari_id,
+            "2025-09-11",
+            invoice_data=_json.dumps(
+                {
+                    "amount": 35.0,
+                    "claimable_amount": 35.0,
+                    "services": "Previcox 57mg 60s (Aari portion split from combined "
+                    "177.50 charge; 142.50 was Echo vaccination, excluded)",
+                }
+            ),
+        )
+
+    detail = claim_status.claim_detail(claim_id)
+    assert detail["invoice_note"] == (
+        "Previcox 57mg 60s (Aari portion split from combined 177.50 charge; "
+        "142.50 was Echo vaccination, excluded)"
+    )
+
+    # A claim WITH structured items gets no invoice_note — items already say it.
+    with db.get_connection() as conn:
+        claim_id_2 = _insert_claim(
+            conn,
+            aari_id,
+            "2025-09-12",
+            invoice_data=_json.dumps({"items": [{"description": "Checkup", "amount": 80.0}]}),
+        )
+    assert claim_status.claim_detail(claim_id_2)["invoice_note"] is None
 
 
 def test_no_module_substitutes_the_invoice_total_for_a_claimable_subtotal():

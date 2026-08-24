@@ -2415,6 +2415,13 @@ def submissions_awaiting_reply() -> list[dict]:
     return out
 
 
+# Keys `claim_detail` already surfaces structurally — anything else stored as
+# a string on `invoice_data` is a free-text note, not a field to skip past.
+_STRUCTURED_INVOICE_KEYS = frozenset(
+    {"items", "invoice_number", "amount", "claimable_amount", "date"}
+)
+
+
 def claim_detail(claim_id: int) -> dict | None:
     """Everything about one claim, for answering "why is #21 like this?" — the
     transaction, invoice line items, claimable subtotal, current flag, and every
@@ -2480,6 +2487,22 @@ def claim_detail(claim_id: int) -> dict | None:
         # null as zero or reaching for invoice_amount.
         "claimable_amount_recorded": claimable_recorded,
         "items": invoice.get("items") or [],
+        # Older extractions have no structured `items` array, only a free-text
+        # note under whatever key the extraction used (e.g. `services`) — claim
+        # #19's entire explanation for its reduced claimable amount lived only
+        # here, invisible to every renderer that only formatted `items`.
+        "invoice_note": (
+            None
+            if invoice.get("items")
+            else next(
+                (
+                    v
+                    for k, v in invoice.items()
+                    if k not in _STRUCTURED_INVOICE_KEYS and isinstance(v, str) and v
+                ),
+                None,
+            )
+        ),
         "events": [
             {
                 "event_type": e["event_type"],
@@ -2488,6 +2511,71 @@ def claim_detail(claim_id: int) -> dict | None:
             }
             for e in events
         ],
+    }
+
+
+_MAX_SIBLINGS = 10
+
+
+def charge_breakdown(claim_id: int) -> dict | None:
+    """Every claim sharing this claim's bank charge, and whether their claimable
+    amounts reconcile to it.
+
+    One bank charge can carry several claims, one per pet (ADR-0019). Nothing
+    exposed that relationship or checked the arithmetic — investigating claim
+    #19 (a $177.50 Kings Vet charge covering Aari's $35 Previcox and Echo's
+    $142.50 vaccination) needed raw SQL to find that the two claims fully
+    accounted for the charge, and that claim #19's own claimable amount had
+    never been recorded in the first place.
+
+    Reuses `claimable_subtotal` rather than reading `invoice_data` directly —
+    that's the one accessor with no fallback to the invoice total.
+    """
+    with db.get_connection() as conn:
+        claim = conn.execute(
+            "SELECT transaction_id FROM vet_claims WHERE id = ?", (claim_id,)
+        ).fetchone()
+        if claim is None:
+            return None
+        txn = conn.execute(
+            "SELECT date, amount, merchant FROM bank_transactions WHERE id = ?",
+            (claim["transaction_id"],),
+        ).fetchone()
+        siblings = conn.execute(
+            "SELECT vc.id, vc.invoice_data, p.name AS pet_name "
+            "FROM vet_claims vc LEFT JOIN pets p ON p.id = vc.pet_id "
+            "WHERE vc.transaction_id = ? ORDER BY vc.id",
+            (claim["transaction_id"],),
+        ).fetchall()
+
+    truncated = len(siblings) > _MAX_SIBLINGS
+    claims = []
+    recorded_sum = 0.0
+    for row in siblings[:_MAX_SIBLINGS]:
+        value, recorded = claimable_subtotal(row["invoice_data"])
+        if recorded:
+            recorded_sum += value
+        claims.append(
+            {
+                "claim_id": row["id"],
+                "pet_name": row["pet_name"],
+                "claimable_amount": value if recorded else None,
+                "recorded": recorded,
+            }
+        )
+
+    charge_amount = abs(txn["amount"])
+    gap = round(charge_amount - recorded_sum, 2)
+    return {
+        "claim_id": claim_id,
+        "transaction_id": claim["transaction_id"],
+        "charge_date": txn["date"],
+        "merchant": txn["merchant"],
+        "charge_amount": charge_amount,
+        "claims": claims,
+        "truncated": truncated,
+        "gap": gap,
+        "reconciled": abs(gap) < 0.01,
     }
 
 
