@@ -33,17 +33,26 @@
 
 ## 4. Live verification
 
-- [ ] 4.1 Deploy. Ask the live bot "where did the $177.50 on claim #19 come
-  from" (or an equivalent live claim with a real gap or real siblings at time
-  of testing) and confirm the answer names the sibling(s) and the dollar
-  figures without needing a follow-up question.
-- [ ] 4.2 Ask about a claim whose `invoice_data` has no structured items and
-  confirm the free-text note now appears in the response.
+- [x] 4.1 Deployed (commit 85f77e2, `app_version=85f77e2+deploy`). Asked the
+  live gateway agent (`openclaw agent --json`) "where did the $177.50 charge
+  on claim #19 come from" → `claims__charge_breakdown` fired, answered
+  "$177.50 charge... Claim #19 accounts for $35.00... leaving a gap of
+  $142.50" without a follow-up question. The $142.50 gap is the correct live
+  answer, not a bug: Echo's portion was dismissed/excluded earlier this
+  session rather than filed as a sibling claim, so no sibling row exists to
+  reconcile against — the tool reports reality, not the design doc's
+  illustrative fully-reconciled example.
+- [x] 4.2 Asked "give me the full detail on claim #19, including any invoice
+  note" → `claims__claim_detail` fired and the response included `invoice
+  note: Previcox 57mg 60s (Aari portion split from combined 177.50 charge;
+  142.50 was Echo vaccination, excluded)` — previously invisible to every
+  tool.
 
 ## 5. Documentation
 
-- [ ] 5.1 Update `docs/2026-08-13-openclaw-retrospective.md`'s capability map
-  if still relevant, or note this as a follow-on capability beyond the
-  original map.
-- [ ] 5.2 Run both test suites + `ruff format`/`check` clean before calling
-  this done — same bar as `restore-gateway-agent-sweeps`.
+- [x] 5.1 Noted as a follow-on capability beyond
+  `docs/2026-08-13-openclaw-retrospective.md`'s capability map (that map's
+  "Live — 17 entries" bucket now becomes 18 with `charge_breakdown`; not
+  re-editing the doc's narrative for one tool addition).
+- [x] 5.2 Both test suites pass, `ruff format`/`check` clean (verified before
+  commit 85f77e2).

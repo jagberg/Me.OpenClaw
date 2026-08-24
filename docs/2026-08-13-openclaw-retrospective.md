@@ -81,11 +81,11 @@ five tools added and verified live in Telegram.
 
 ```mermaid
 flowchart TB
-    subgraph Live["live today — mcp_server.TOOLS, 17 entries"]
+    subgraph Live["live today — mcp_server.TOOLS, 18 entries"]
         direction LR
         L1[query_claims]
         L2[pending_actions]
-        L3[claim_detail / claim_history]
+        L3[claim_detail / claim_history / charge_breakdown]
         L4[submissions_awaiting_reply]
         L5["list_tasks, propose_create_task,<br/>propose_close_task"]
         L6["propose_* — mark_sent, set_condition,<br/>assign_pet, mark_resolved, split_between_pets"]
