@@ -126,6 +126,43 @@ Every LLM call is rate-limited and logged to the `llm_calls` table (provider, pu
 - `/data/invoices` = `app/data/invoices` — per-visit invoice PDFs sliced out of vet emails.
 - `app/data/` also holds Gmail credentials/token. The whole directory and `app/.env` are gitignored.
 
+## Backup & migration
+
+Everything live and stateful lives outside git, split across two files and one directory. To move
+this install to another machine, or just back it up, these are the only moving parts:
+
+| What | Where (live) | Contains |
+|---|---|---|
+| App secrets | `app/.env` in the **deploy worktree** (`C:\Code\Me.OpenClaw-telegram-claimquery`, not the main checkout) | Gemini/Groq/OpenAI keys, Telegram bot token, owner/policy/bank payout details |
+| Gateway secret | root `.env` in the same deploy worktree | `INTERNAL_API_SECRET` (must match `app/.env`'s copy — compose fails closed if it doesn't), `TELEGRAM_BOT_TOKEN` |
+| Live data | `app/data/` in the **main checkout** (`C:\code\Me.OpenClaw`) — bind-mounted into the app container at `/data` regardless of which worktree is deployed | `openclaw.db` (+ dated `.bak-*` snapshots), Gmail `token.json`/`credentials.json`, `claims/`, `invoices/`, `petcover-claim-template.pdf`, `backup.log` |
+
+**Why two `.env` files in a different directory than the data:** compose resolves `env_file` relative
+to the deploy worktree's working dir, but `docker-compose.yml` binds `/data` to the main checkout's
+`app/data` on purpose — one database, not two. Don't assume the "live" `.env` is the one in
+`C:\code\Me.OpenClaw`; confirm which worktree is actually running first.
+
+**Finding the live paths (don't trust docs — the deploy worktree has moved before):**
+
+```
+docker compose ps
+docker inspect <app-container-id>     --format "{{json .Mounts}}"   # -> live app/data
+docker inspect <app-container-id>     --format "{{json .Config.Labels}}" | grep working_dir  # -> deploy worktree
+docker inspect <gateway-container-id> --format "{{json .Mounts}}"
+```
+
+The container's `com.docker.compose.project.working_dir` label names the deploy worktree; `app/.env`
+and root `.env` are resolved relative to it, not to the main checkout.
+
+**Before trusting a copy of `INTERNAL_API_SECRET` in two files, compare them without printing either
+value** — hash just that line in each file and compare hashes (`Compare-Object`, or `sha256sum` on the
+grepped line). A mismatch means the gateway's `/internal` calls will 403.
+
+**What to zip for a migration:** `app/.env` (renamed, e.g. `app.env`), root `.env` (renamed `root.env`),
+and the whole `app/data/` directory as-is. All three are gitignored, so a git clone of this repo alone
+gives you none of it. Treat the resulting archive as live secrets + bank/invoice data — delete it once
+the transfer is confirmed on the other end.
+
 ## Setup
 
 ```
