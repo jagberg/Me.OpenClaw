@@ -16,7 +16,7 @@ degradation, and gateway cron — are not yet true. They are specified in
 when that change archives. Today the Python app still holds the bot token.
 
 Implemented across `docker-compose.yml` (two services, fixed subnet),
-`scripts/deploy.ps1`, `scripts/gateway_seed.sh`, `scripts/gateway_preflight.py`,
+`scripts/deploy.ps1` (and its macOS port `scripts/deploy.sh`), `scripts/gateway_seed.sh`, `scripts/gateway_preflight.py`,
 `app/gateway-plugin/` and `app/gateway-workspace/`. See ADR-0023, ADR-0024,
 ADR-0025 and `docs/gateway-deploy.md`.
 ## Requirements

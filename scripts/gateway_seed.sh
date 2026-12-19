@@ -175,7 +175,16 @@ fi
 # `0m` also drops HEARTBEAT.md from normal bootstrap context, which is why the
 # file stays in the workspace rather than being deleted: it costs nothing now and
 # it is the thing to edit if a real poll ever exists.
-oc config set agents.defaults.heartbeat.every '"0m"'
+#
+# 2026.12.15 RETIRED the heartbeat: `agents.defaults.heartbeat` is no longer in the
+# config schema ("Unrecognized key"), so setting it failed the whole seed and with
+# it the deploy (2026-12-19). Absent means off on those versions, so only set it
+# where the schema still knows the key -- an older image would still run one.
+if oc config schema 2>/dev/null | grep -q '"heartbeat"'; then
+  oc config set agents.defaults.heartbeat.every '"0m"'
+else
+  echo "heartbeat: retired in this gateway version, nothing to disable"
+fi
 
 # Acknowledgement reactions, which the gateway does natively and this project
 # spent two deploys hand-rolling in the plugin instead.

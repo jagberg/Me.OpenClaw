@@ -80,7 +80,7 @@ def classify_unflagged() -> int:
     rows get a pending_match vet_claims row created. Returns count classified."""
     with db.get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, merchant, category FROM bank_transactions WHERE vet_flag IS NULL"
+            "SELECT id, merchant, category, amount FROM bank_transactions WHERE vet_flag IS NULL"
         ).fetchall()
 
     for row in rows:
@@ -89,6 +89,10 @@ def classify_unflagged() -> int:
             conn.execute(
                 "UPDATE bank_transactions SET vet_flag = ? WHERE id = ?", (int(flag), row["id"])
             )
-            if flag:
+            # A vet CREDIT (refund, reversal) is not a charge to claim: it would
+            # become a claim with nothing to match, and a refund paired with its
+            # charge (Vets Love Pets, 03/08/2026, +/-$130.15) produced two. The row
+            # keeps vet_flag=1 -- the merchant IS a vet -- it just gets no claim.
+            if flag and row["amount"] < 0:
                 _create_pending_claim(conn, row["id"])
     return len(rows)

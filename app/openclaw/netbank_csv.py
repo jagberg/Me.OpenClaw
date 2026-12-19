@@ -34,13 +34,38 @@ def _parse_row(row: list[str]) -> dict:
     return {"date": date.isoformat(), "amount": amount, "merchant": merchant}
 
 
+def _header_order(row: list[str]) -> list[int] | None:
+    """Column indexes (date, amount, description, balance) from a header row, or
+    None if `row` is data. NetBank's classic export has no header and puts Amount
+    before Description; the newer one (seen 2026-12) is headed
+    `"Transaction Date","Description","Amount","Balance"` — same four fields,
+    different order, so map by name rather than guess by position."""
+    names = [c.strip().lower() for c in row]
+    if not any("date" in n for n in names):
+        return None
+
+    def find(word: str) -> int:
+        for i, n in enumerate(names):
+            if word in n:
+                return i
+        raise CsvParseError(f"header has no {word!r} column: {row}")
+
+    return [find("date"), find("amount"), find("description"), find("balance")]
+
+
 def parse(csv_text: str) -> list[dict]:
-    """Parses NetBank's no-header 4-column export. Raises CsvParseError on the first
-    row that doesn't fit — never inserts partial/garbage data (see spec scenario)."""
+    """Parses NetBank's 4-column export, with or without a header row. Raises
+    CsvParseError on the first row that doesn't fit — never inserts
+    partial/garbage data (see spec scenario)."""
     rows = []
+    order = None
     for line_number, row in enumerate(csv.reader(csv_text.splitlines()), start=1):
         if not row:
             continue
+        if not rows and order is None and (order := _header_order(row)) is not None:
+            continue
+        if order is not None and len(row) == EXPECTED_COLUMNS:
+            row = [row[i] for i in order]
         try:
             rows.append(_parse_row(row))
         except CsvParseError as exc:
@@ -57,8 +82,23 @@ def import_rows(rows: list[dict]) -> tuple[int, int, int]:
     """
     inserted = 0
     now = datetime.now(timezone.utc).isoformat()
+    # Dedupe on date+amount by COUNT, not on merchant text: NetBank's two export
+    # formats spell the same charge differently ("THE SHIRE VETERINARY CARINGBAH
+    # NSW" vs "The Shire Vet"), so a merchant-keyed check let a headed export
+    # re-import 389 already-held rows and re-claim 8 already-claimed charges
+    # (2026-12-19). A file row is new only if the file holds more rows for that
+    # date+amount than the DB already does — which still admits two genuine
+    # same-day same-amount charges.
+    seen: dict[tuple, int] = {}
     with db.get_connection() as conn:
         for r in rows:
+            key = (r["date"], r["amount"])
+            seen[key] = seen.get(key, 0) + 1
+            held = conn.execute(
+                "SELECT COUNT(*) FROM bank_transactions WHERE date = ? AND amount = ?", key
+            ).fetchone()[0]
+            if held >= seen[key]:
+                continue
             cur = conn.execute(
                 "INSERT OR IGNORE INTO bank_transactions (date, amount, merchant, created_at) "
                 "VALUES (?, ?, ?, ?)",

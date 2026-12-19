@@ -120,6 +120,55 @@ def test_netbank_csv_parses_and_dedups_on_reupload():
     assert (read_second, skipped_second) == (2, 2)
 
 
+def test_netbank_csv_headed_export_maps_columns_by_name():
+    # NetBank's newer export: header row, Description BEFORE Amount (seen 2026-12).
+    rows = netbank_csv.parse(
+        '"Transaction Date","Description","Amount","Balance"\n'
+        '"17/12/2026","Pet Circle","-156.28","0"\n'
+    )
+    assert rows == [{"date": "2026-12-17", "amount": -156.28, "merchant": "Pet Circle"}]
+
+
+def test_netbank_csv_overlap_across_formats_does_not_reimport():
+    # Same charge, two spellings (old vs new export) — must not become two rows
+    # (2026-12-19: 389 re-imported rows, 8 duplicate claims). Two genuine
+    # same-day same-amount charges in one file must still both land.
+    db.init_db()
+    netbank_csv.import_rows(
+        netbank_csv.parse('03/03/2026,"-77.77","THE SHIRE VETERINARY CARINGBAH NSW",""\n')
+    )
+    _, inserted, skipped = netbank_csv.import_rows(
+        netbank_csv.parse(
+            '"Transaction Date","Description","Amount","Balance"\n'
+            '"03/03/2026","The Shire Vet","-77.77","0"\n'
+            '"04/03/2026","Coffee","-5.5","0"\n'
+            '"04/03/2026","Bakery","-5.5","0"\n'
+        )
+    )
+    assert (inserted, skipped) == (2, 1), (inserted, skipped)
+
+
+def test_a_vet_refund_is_flagged_but_never_becomes_a_claim():
+    db.init_db()
+    netbank_csv.import_rows(
+        netbank_csv.parse(
+            '05/05/2026,"-61.00","REFUNDTEST VETERINARY CLINIC",""\n'
+            '05/05/2026,"61.00","REFUNDTEST VETERINARY CLINIC",""\n'
+        )
+    )
+    vet_detection.classify_unflagged()
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT t.amount, t.vet_flag, v.id AS claim_id FROM bank_transactions t "
+            "LEFT JOIN vet_claims v ON v.transaction_id = t.id "
+            "WHERE t.merchant = 'REFUNDTEST VETERINARY CLINIC' ORDER BY t.amount"
+        ).fetchall()
+    assert [(r["amount"], r["vet_flag"], r["claim_id"] is not None) for r in rows] == [
+        (-61.0, 1, True),
+        (61.0, 1, False),
+    ], [tuple(r) for r in rows]
+
+
 def test_netbank_csv_bad_layout_raises_visibly():
     try:
         netbank_csv.parse('09/07/2026,"-19.64","EXTRA","COLUMN","HERE"\n')

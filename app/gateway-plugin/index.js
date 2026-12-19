@@ -138,7 +138,7 @@ async function claimCommandMenu(logger) {
     return;
   }
   const body = {
-    commands: COMMANDS.map((c) => ({ command: c.name, description: c.description })),
+    commands: [...COMMANDS, ...MENU_ONLY_COMMANDS].map((c) => ({ command: c.name, description: c.description })),
     scope: { type: "chat", chat_id: Number(CHAT_ID) },
   };
   // The try/catch is load-bearing, not defensive habit. This runs fire-and-forget
@@ -159,7 +159,7 @@ async function claimCommandMenu(logger) {
     });
     const result = await response.json().catch(() => ({}));
     if (result?.ok) {
-      logger?.info?.(`claims: chat command menu set to ${COMMANDS.length} entries`);
+      logger?.info?.(`claims: chat command menu set to ${body.commands.length} entries`);
     } else {
       // Loud, not fatal. A wrong menu is cosmetic; a plugin that refused to load
       // over it would take the whole tap path down with it.
@@ -446,29 +446,40 @@ function registerDocumentUpload(api) {
  * A generous window (10 minutes) because the two messages are typed
  * separately by a person, not machine-paced.
  */
+/**
+ * Typed commands that belong in Justin's menu but are NOT button commands, so
+ * they stay out of `COMMANDS` (which the preflight diffs against
+ * `gateway_client.BUTTON_COMMANDS`). `upload_tx`, not `upload-tx`: Telegram's
+ * setMyCommands accepts only [a-z0-9_], and one bad name rejects the WHOLE
+ * menu update, not just that entry. Registered under this one name only:
+ * 2026.12.15's Telegram channel normalises `upload-tx` to `upload_tx` itself,
+ * so registering both logs `Plugin command "/upload_tx" is duplicated`.
+ */
+const MENU_ONLY_COMMANDS = [{ name: "upload_tx", description: "Import the NetBank CSV just sent" }];
+
 function registerUploadTxCommand(api) {
   if (typeof api.registerCommand !== "function") {
-    api.logger?.error?.("claims: api.registerCommand is unavailable -- /upload-tx cannot import the file");
+    api.logger?.error?.("claims: api.registerCommand is unavailable -- /upload_tx cannot import the file");
     return;
   }
   api.registerCommand({
-    name: "upload-tx",
+    name: "upload_tx",
     description: "Import the NetBank CSV just sent",
     acceptsArgs: false,
     handler: async (ctx) => {
-      const correlation = correlationId("upload-tx", ctx);
+      const correlation = correlationId("upload_tx", ctx);
       const username = ctx.senderUsername ?? ctx.userName ?? ctx.username ?? null;
       try {
         const staged = await findNewestStagedFile(10 * 60 * 1000);
         if (!staged) {
           return {
-            text: "No recent file found -- send the CSV as a document attachment (no caption), then /upload-tx.",
+            text: "No recent file found -- send the CSV as a document attachment (no caption), then /upload_tx.",
           };
         }
         const text = await forwardStagedCsv(staged.path, { username, correlation });
         return { text };
       } catch (err) {
-        return { text: `/upload-tx could not read or forward the file: ${String(err)}`.slice(0, 3500) };
+        return { text: `/upload_tx could not read or forward the file: ${String(err)}`.slice(0, 3500) };
       }
     },
   });

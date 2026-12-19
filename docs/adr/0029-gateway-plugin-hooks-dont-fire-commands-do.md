@@ -92,3 +92,15 @@ all — a different, unaffected code path.
   not been proven live post-cutover either, by this same mechanism. Flagged
   here rather than fixed — verifying and, if broken, redesigning it is a
   separate piece of work.
+
+## Amendment (2026-12-19): the command is `/upload_tx`
+
+Telegram's `setMyCommands` only accepts names matching `[a-z0-9_]`, and one
+invalid name rejects the whole menu, so `/upload-tx` never appeared in the
+menu. The plugin now registers `upload_tx` and adds it to the per-chat menu
+(`MENU_ONLY_COMMANDS` in `app/gateway-plugin/index.js`). Gateway 2026.12.15
+normalises a typed `/upload-tx` to `upload_tx`, so the old spelling still
+works when typed. Registering both names makes the gateway warn
+"/upload_tx is duplicated", so only the underscore name is registered.
+Read `/upload-tx` above as `/upload_tx`.
+

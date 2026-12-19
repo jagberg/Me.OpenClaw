@@ -5,7 +5,7 @@ Personal assistant that watches for vet expenses and does the insurance-claim le
 Built for one household (two dogs, two insurers). Three promises it never breaks:
 
 - **Never sends email.** Gmail drafts only — Justin reviews and hits send himself.
-- **Never stores bank logins.** Transactions arrive via manual NetBank CSV upload — the dashboard, or a document sent to the Telegram bot (`/upload-tx` to import a just-sent file; a caption-less document is also picked up directly when the gateway's dispatch hooks fire).
+- **Never stores bank logins.** Transactions arrive via manual NetBank CSV upload — the dashboard, or a document sent to the Telegram bot (`/upload_tx` to import a just-sent file; a caption-less document is also picked up directly when the gateway's dispatch hooks fire).
 - **Never guesses required claim fields.** Anything it can't derive from a document (the claimed condition, an ambiguous pet) is flagged and asked — on Telegram and the dashboard — not inferred.
 
 ## The goal
@@ -15,11 +15,12 @@ Vet visits generate a paper chase: a card charge, an emailed invoice (sometimes 
 ## The process, end to end
 
 ```
-NetBank CSV upload (dashboard, or Telegram document + /upload-tx)
+NetBank CSV upload (dashboard, or Telegram document + /upload_tx)
         │
         ▼
 vet_detection ── keyword match on merchant, LLM fallback, non-vet denylist
-        │              creates a vet_claims row per vet charge
+        │              creates a vet_claims row per vet charge (debits only —
+        │              a vet refund/credit is flagged but never becomes a claim)
         ▼
 invoice_matching ── Gmail search per claim (see "How matching works")
         │   ├─ matched → invoice + amount + date recorded on the claim
@@ -173,9 +174,9 @@ python scripts/gmail_auth.py   # one-time OAuth consent (opens a browser)
 .venv/Scripts/uvicorn openclaw.main:app --port 8000
 ```
 
-Dashboard at `http://localhost:8000` — upload a NetBank CSV there to kick the pipeline. Also: `/basic` (phone-first card view), `/health` (deploy version, whether Telegram polling is actually alive, unprocessed-message count), `/messages.jsonl` (the full Telegram message stream for reinforcement learning, one JSON object per line).
+Dashboard at `http://localhost:8000` — upload a NetBank CSV there to kick the pipeline. Both NetBank export shapes import: the old headerless `date, amount, description, balance` and the newer headed `Date, Description, Amount, Balance` (columns are mapped by header name). Overlapping exports are safe to re-upload: rows are deduped by **count** per `(date, amount)`, not by merchant text, because the two formats word the same merchant differently. Also: `/basic` (phone-first card view), `/health` (deploy version, whether Telegram polling is actually alive, unprocessed-message count), `/messages.jsonl` (the full Telegram message stream for reinforcement learning, one JSON object per line).
 
-Production runs in Docker via `./scripts/deploy.ps1`, which stamps the image with the git SHA and prints `/health` afterwards; `app/data` is bind-mounted at `/data`. A bare `docker compose up -d --build` works but leaves the deploy version `unknown`, which mistags every logged message (ADR-0015).
+Production runs in Docker via `./scripts/deploy.ps1` (Windows) or `./scripts/deploy.sh` (macOS/Linux, same steps), which stamps the image with the git SHA and prints `/health` afterwards; `app/data` is bind-mounted at `/data`. A bare `docker compose up -d --build` works but leaves the deploy version `unknown`, which mistags every logged message (ADR-0015).
 
 Tests: `cd app && .venv/Scripts/python tests/test_core.py` — assert-based, no pytest, fully hermetic (all LLM keys force-blanked, vision calls stubbed; tests never spend API tokens).
 

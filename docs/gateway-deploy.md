@@ -8,6 +8,16 @@ agent sessions and cron. One command brings up both:
 ./scripts/deploy.ps1 -SkipTurnCheck   # skips the one agent turn the preflight spends
 ```
 
+```bash
+./scripts/deploy.sh                    # macOS/Linux port, same steps
+./scripts/deploy.sh --skip-turn-check  # (also --skip-preflight)
+```
+
+`deploy.sh` runs the preflight with `python3` when it is 3.10+, otherwise via
+`uv run --no-project --python 3.12` (macOS ships 3.9, which the preflight's
+type syntax rejects). The data bind mount comes from `docker-compose.override.yml`
+(`./app/data:/data`) on the Mac; the main file still carries the Windows path.
+
 A partial start is a **failure**, not a success — one runtime up and the other
 down is the state that looks fine and silently does half the job.
 
@@ -31,7 +41,7 @@ empty, and the preflight fails the deploy naming it.
 
 ## What the preflight asserts
 
-`scripts/gateway_preflight.py`, run by `deploy.ps1`. Every check exists because
+`scripts/gateway_preflight.py`, run by `deploy.ps1` / `deploy.sh`. Every check exists because
 something was found **silently** wrong during the 2026-08-01 spike. All of it is
 configuration, so no test in `app/tests/test_core.py` can see it.
 
@@ -127,3 +137,37 @@ implementation, not re-proved against the new transport.
   `telegram_messages.app_version` exists so the message log is a dataset keyed to
   the code that produced each row; two runtimes mean two versions, and
   conflating them makes the dataset lie.
+
+## Gateway 2026.12.15 upgrade (2026-12-19)
+
+`deploy` pulls `ghcr.io/openclaw/openclaw:latest`, so the first Mac deploy
+silently moved the gateway from 2026.7.1 to **2026.12.15**. What broke, and the fix:
+
+- **Heartbeat config retired.** `agents.defaults.heartbeat` is now an unrecognized
+  key and the seed aborted on it. `gateway_seed.sh` only sets it when
+  `oc config schema` still lists `heartbeat`.
+- **App-side CLI identity must be migrated to SQLite.** The app container's
+  `openclaw` CLI (used by `gateway_client` to send through the gateway) failed with
+  "Legacy client credentials require migration". Doctor inside the app container
+  fails with ENOENT; run it from the gateway image against the app's volume:
+
+  ```bash
+  docker run --rm --network none -u root -e HOME=/root \
+    -e OPENCLAW_SERVICE_REPAIR_POLICY=external \
+    -v meopenclaw_app_openclaw_identity:/root/.openclaw \
+    --entrypoint node ghcr.io/openclaw/openclaw:latest \
+    /app/openclaw.mjs doctor --fix --non-interactive
+  ```
+
+  Pre-migration files were backed up to `/root/.openclaw/identity.bak-20261219`
+  in that volume.
+- **Menu scope spelling.** The gateway now records its default menu scope as
+  `undefined`; the preflight treats that as `default`.
+- **Command names are normalised to `[a-z0-9_]`.** `upload-tx` became
+  `upload_tx`; one invalid name makes Telegram reject the whole `setMyCommands`
+  call. See ADR-0029's amendment.
+- **14 plugins load** (was 3). The boundary-plugins check still passes and
+  `tools.allow` is `["claims__*"]`, but re-review the list after each upgrade.
+- **Cron jobs live in the gateway state volume.** A fresh volume (new machine)
+  has none; `deploy.*` re-declares them via `gateway_cron.sh`.
+

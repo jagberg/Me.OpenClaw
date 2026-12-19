@@ -21,6 +21,7 @@ Two rules this file follows and future checks must keep:
 import argparse
 import json
 import pathlib
+import re
 import shlex
 import subprocess
 import sys
@@ -622,6 +623,11 @@ def check_menu_scopes(gw: Gateway) -> Result:
     found = {
         s for s in ("default", "all_group_chats", "all_private_chats", "chat") if f'"{s}"' in out
     }
+    # 2026.12.15 spells the default scope as `undefined` (no `scope` param at all
+    # is Telegram's default) -- `[undefined, "all_group_chats"]`. Same two scopes;
+    # missing this read as "the gateway changed its scopes" (2026-12-19).
+    if re.search(r"\[\s*undefined\b|,\s*undefined\s*[,\]]", out):
+        found.add("default")
     if found != EXPECTED_MENU_SCOPES:
         return result.fail(
             f"the gateway now writes {sorted(found)}; the app's chat scope may be overwritten"
@@ -721,8 +727,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--app-container",
-        default="meopenclaw-telegram-claimquery-app-1",
-        help="container the app runs in; the send probe execs the gateway CLI there",
+        default=None,
+        help="container the app runs in (default: compose's `app` service, resolved at run "
+        "time -- the name used to be hardcoded to the Windows deploy worktree's project)",
     )
     parser.add_argument(
         "--app-health", default="http://127.0.0.1:8000/health", help="the Python app's health URL"
@@ -756,7 +763,10 @@ def main() -> int:
     )
     results.append(check_media_roots(gw.config("media")))
     results.append(check_inbound_document_path(gw))
-    results.append(check_app_can_send(args.app_container))
+    app_container = args.app_container or subprocess.run(
+        ["docker", "compose", "ps", "-q", "app"], capture_output=True, text=True
+    ).stdout.strip()
+    results.append(check_app_can_send(app_container))
     results.append(check_isolation(gw))
     results.append(check_menu_scopes(gw))
 
