@@ -12,6 +12,12 @@ Built for one household (two dogs, two insurers). Three promises it never breaks
 
 Vet visits generate a paper chase: a card charge, an emailed invoice (sometimes weeks later, sometimes forwarded by a spouse, sometimes a photo scan), a 4-row insurer claim form, and a reply thread that decides whether money comes back. OpenClaw's job is to make Justin's part of that chase three taps: pick a condition, review a draft, hit send. Everything mechanical — finding, matching, extracting, filling, tracking — is automated, and everything the software isn't *sure* about is surfaced as an explicit question rather than a silent guess.
 
+### Runtime architecture
+
+[![OpenClaw runtime architecture](docs/architecture/runtime-architecture.png)](docs/architecture/runtime-architecture.html)
+
+Two runtimes, split deliberately at a trust boundary (ADR-0024): the Python app owns the claims domain, Gmail and SQLite; the OpenClaw gateway owns Telegram, the agent loop and cron, and holds neither a Gmail credential nor a mount into `app/data`. Click the image for the full interactive diagram (pan/zoom, theme toggle, focus tracing).
+
 ## The process, end to end
 
 ```
@@ -213,4 +219,5 @@ Read ADR-0024 (why the domain is not ported), ADR-0025 (where the proposal gate 
 - `CLAUDE.md` (root) — hard rules + hard-won domain knowledge for AI-assisted sessions; `app/openclaw/CLAUDE.md` — module map.
 - `docs/adr/` — architecture decisions. Start with 0006 (service boundary), 0007 (ceiling matching), 0008 (status event log), 0009 (LLM backends), 0010 (vision OCR). For the Telegram side: 0014 (durable message log + replay queue) and 0015 (restart on a dead updater; what ERROR means). For the gateway swap: 0023 (tool allowlist), 0024 (gateway as shell), 0025 (proposal gate). Several older ADRs carry dated addenda from the swap rather than edits — 0002, 0003, 0009, 0014, 0015, 0017.
 - `docs/prd/` — original product requirements.
+- `docs/architecture/` — runtime architecture diagram: `runtime-architecture.html` (interactive) and `runtime-architecture.png` (static, embedded above).
 - `openspec/changes/` — spec-driven change history; each change's `tasks.md` records what was verified against real data.
