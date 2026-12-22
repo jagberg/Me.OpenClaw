@@ -275,7 +275,9 @@ def claimable_subtotal(invoice_data) -> tuple[float | None, bool]:
     value = invoice.get("claimable_amount")
     if value is None:
         return None, False
-    return float(value), True
+    total = invoice.get("amount")
+    # Same cap as invoice_matching.claimable_amount, for rows stored before it.
+    return (float(value) if total is None else min(float(value), float(total))), True
 
 
 def _match_keywords(text: str) -> str | None:
@@ -1942,6 +1944,7 @@ ACTION_PRIORITY = (
     "confirm_resolved",
     "mark_sent",
     "invoice_request_sent",
+    "request_invoice",
     # pet before condition, matching the order process_claim actually blocks in
     # (claim_forms flags "pet not identified" before it looks at the condition)
     "assign_pet",
@@ -2022,6 +2025,7 @@ _ACTION_META = {
         "no invoice means no claim",
         YOU_WAITING_ON_THE_VET,
     ),
+    "request_invoice": ("Email required", "no invoice means no claim", NOBODY_WAITING),
     "set_condition": ("Set condition", "the claim can't be drafted", NOBODY_WAITING),
     "assign_pet": ("Assign pet", "the claim can't be filled", NOBODY_WAITING),
     # Justin's own words on the old card: "It also said Petcover is waiting on me
@@ -2126,6 +2130,11 @@ def _action_kind_from_row(claim: dict) -> str | None:
     # every claim and is useless as a predicate.
     if flag == "invoice_request_drafted":
         return "invoice_request_sent"
+    # A failed send is offered again, not left as a warning with no button.
+    if claim["status"] == "pending_match" and flag.startswith(
+        ("invoice_request_needs_ok", "invoice request send failed")
+    ):
+        return "request_invoice"
     if flag.endswith(_INSURER_UNDEFINED):
         return "blocked_insurer"
     # Checked before the general settlement-flag branch: once queued, the

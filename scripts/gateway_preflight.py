@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import sys
 import urllib.request
+from datetime import datetime
 
 # Groq free tier is 12,000 tokens per minute. The ceiling is set below it with
 # room to spare: a turn that only just fits fails the moment an answer is long.
@@ -703,6 +704,39 @@ def check_button_commands(gw: Gateway, app_health: dict | None, commands: tuple)
     return result.ok(f"{len(registered)} reported, no collisions in the gateway log")
 
 
+def check_plugin_hooks(gw: Gateway) -> Result:
+    """The gateway accepted the claims plugin's hooks, as of THIS boot.
+
+    It refuses one by logging a warning and carrying on: `registerHook` for
+    `before_dispatch` was accepted, listed as `ready`, and never called. The
+    result was every button tap and typed condition reaching the model, with
+    the reason printed at each boot and read by nobody (2026-12-22). The log
+    survives restarts, so only lines newer than the gateway process count."""
+    result = Result("plugin hooks accepted")
+    code, out, _ = gw.shell(
+        "stat -c %Y /proc/1; grep -hE 'hook' /home/node/.openclaw/logs/gateway.log | "
+        "grep -F 'plugin=claims' | tail -40"
+    )
+    lines = out.splitlines()
+    if not lines or not lines[0].strip().isdigit():
+        return result.skip(
+            "the gateway log was unreadable; whether taps reach the app is UNVERIFIED"
+        )
+    booted = int(lines[0])
+    refused = []
+    for line in lines[1:]:
+        try:
+            entry = json.loads(line)
+            at = datetime.fromisoformat(entry["_meta"]["date"].replace("Z", "+00:00"))
+        except (ValueError, KeyError):
+            continue
+        if at.timestamp() >= booted:
+            refused.append(str(entry.get("1", ""))[:200])
+    if refused:
+        return result.fail(f"a hook will never run, so taps reach the model: {refused[-1]}")
+    return result.ok("no refusals logged since boot")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -763,9 +797,12 @@ def main() -> int:
     )
     results.append(check_media_roots(gw.config("media")))
     results.append(check_inbound_document_path(gw))
-    app_container = args.app_container or subprocess.run(
-        ["docker", "compose", "ps", "-q", "app"], capture_output=True, text=True
-    ).stdout.strip()
+    app_container = (
+        args.app_container
+        or subprocess.run(
+            ["docker", "compose", "ps", "-q", "app"], capture_output=True, text=True
+        ).stdout.strip()
+    )
     results.append(check_app_can_send(app_container))
     results.append(check_isolation(gw))
     results.append(check_menu_scopes(gw))
@@ -776,6 +813,7 @@ def main() -> int:
     from openclaw.button_commands import BUTTON_COMMANDS
 
     results.append(check_button_commands(gw, app_health, BUTTON_COMMANDS))
+    results.append(check_plugin_hooks(gw))
 
     if args.skip_turn:
         # Named rather than omitted. A skipped budget check must not read as a

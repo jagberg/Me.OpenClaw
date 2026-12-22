@@ -92,11 +92,15 @@ Every generated claim form SHALL have the "continuation of a previously claimed 
 - **THEN** the continuation field is ticked
 
 ### Requirement: The invoice-request email carries the visit details
-The system SHALL draft (never send) an invoice-request email to the vet using Justin's template: visit date (`dd-MMM-yyyy`), pet name and surname (falling back to a generic placeholder when unassigned), the charged amount, and a sign-off.
+The system SHALL compose the invoice-request email to the vet (sent only on Justin's Request tap, ADR-0030) using Justin's template: visit date (`dd-MMM-yyyy`), pet name and surname (falling back to a generic placeholder when unassigned), the charged amount, and a sign-off.
 
 #### Scenario: Invoice request for a known pet
-- **WHEN** a request is drafted for an Aari transaction on 2025-08-08 charged $44.75
+- **WHEN** a request is composed for an Aari transaction on 2025-08-08 charged $44.75
 - **THEN** the body names the visit as 08-Aug-2025, the pet as Aari Goldberg, and the amount as $44.75
+
+#### Scenario: Invoice request for several visits
+- **WHEN** a request covers more than one visit to the same vet
+- **THEN** the body lists each visit's date and amount, and names a single pet only when every visit is known to be that pet's
 
 ### Requirement: Condition and pet input accepted from either surface
 Condition text and pet assignment SHALL be accepted from Telegram as well as the dashboard, applying the identical update, so a claim can be unblocked from either. Pet may additionally be assigned automatically from patient facts printed on the matched invoice.

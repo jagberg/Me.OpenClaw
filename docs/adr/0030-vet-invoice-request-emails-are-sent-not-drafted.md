@@ -69,3 +69,66 @@ proposal/design/specs/tasks.
 - Any future request to auto-send a *different* email type needs its own
   explicit decision from Justin — this ADR's scope is not a precedent for
   "sending is fine now," it is a named, narrow exception.
+
+## Amendment (2026-12-21): sent only after Justin taps Request
+
+**Decision:** an invoice-request email still goes out directly (no Gmail
+draft), but only after Justin taps **Request** for that claim. When matching
+finds no invoice, `pipeline._maybe_send_invoice_request` sets
+`flag = 'invoice_request_needs_ok'` and sends nothing. `notify_claim_states`
+then sends one prompt per vet listing the claims, with a `✉️ Request #N`
+button each and `✉️ Request all N`. `/request <id>[,<id>…]` (a button command,
+in `BUTTON_COMMANDS`) calls `pipeline.request_invoices`, which sends and
+replies per claim. The claim also appears in `/actions` as "Request invoice?".
+
+**Reasoning:** Justin's words: "If there are new transactions without an
+invoice it should let me confirm which ones should be requested." Two
+automatic sends in one week went where they should not: on 2026-12-19 a
+duplicate-import bug (ADR-0033) emailed Vets Love Pets about a dog-food
+charge, and the five sends on 2026-12-21 happened in one burst. Neither can be
+recalled. A tap costs seconds.
+
+**Trade-off accepted:** a missing invoice is no longer chased unattended. A
+prompt Justin ignores leaves the claim waiting. It stays visible in
+`/actions`, but nothing nudges beyond that.
+
+**Also dropped:** the `INVOICE_MATCH_WINDOW_DAYS` wait before a request. It
+existed so an unattended send didn't chase an invoice already on its way. A
+tapped request is Justin's own decision, so the prompt appears on the first
+tick that finds no invoice.
+
+**Supersedes:** the "sent automatically" half of this ADR. Sending rather than
+drafting, and the single permitted `send()` call site, stand.
+
+## Amendment (2026-12-22): one email per vet, not one per claim
+
+**Decision:** a Request tap sends one email to each vet, listing every tapped
+visit there. `pipeline.request_invoices` groups claims by the vet's email
+address and calls `invoice_matching.send_invoice_request(claims)` once per
+group. That function is still the single permitted `send()` call site. When two
+or more vets are waiting, one extra card offers `✉️ Request all N` across them.
+Only `request_invoices` can reach the send: `_maybe_send_invoice_request`, which
+the tick calls, now only sets the "email required" flag.
+
+**Reasoning:** Justin's words: "Let's just say there's 3 for one vet, 2 for
+another. It should send off 2 emails." On 2026-12-21 one clinic received five
+near-identical emails in one burst. Grouping is by address because the bank
+spells one clinic several ways (ADR-0033).
+
+**The tap stays.** The same message describes the sends as part of the flow
+without mentioning a confirmation. The 2026-12-21 amendment above records the
+opposite request ("let me confirm which ones should be requested"), made after
+two unattended sends went wrong. The tap was kept and the conflict was put to
+Justin rather than settled here.
+
+**Wording:** one visit still uses Justin's own template, unchanged. Several
+visits use `INVOICE_REQUEST_BODY_MANY`, the same letter with a list of dates and
+amounts. Justin has not reviewed that wording. A pet is named only when every
+visit in the email is known to be that pet; otherwise "Aari or Echo".
+
+**Failure handling:** one vet's failed send flags only that vet's claims, and
+`/actions` offers the button again. Taps are serialised by a lock, so a double
+tap cannot send twice.
+
+**Trade-off accepted:** a vet that answers only some of the listed visits leaves
+the rest marked as requested, with nothing re-asking.

@@ -4,7 +4,9 @@ import logging
 import os
 import signal
 import socket
+import threading
 from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
 
 from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
@@ -263,8 +265,17 @@ def _summarize_matched_flag(claim, label: str) -> str:
     """Explain, in plain terms, why a matched claim is still blocked — so Justin
     can act from the message instead of decoding a raw flag string."""
     flag = claim["flag"] or ""
+    visit = f"{claim['txn_date']}, {claim['txn_merchant']}"
+    if claim["pet_id"] is None and flag.startswith("pet not identified"):
+        return "\n".join(
+            [
+                f"📨 Invoice in for claim #{claim['id']} — {visit}",
+                *_invoice_lines(claim),
+                "It doesn't say which pet. Which pet is it for?",
+            ]
+        )
     who = label if claim["pet_name"] else f"Unassigned claim #{claim['id']}"
-    lines = [f"⚠ {who} — {claim['txn_date']}, {claim['txn_merchant']}", *_invoice_lines(claim)]
+    lines = [f"⚠ {who} — {visit}", *_invoice_lines(claim)]
     if "possible additional invoice" in flag:
         gap = flag.split("unexplained")[-1].strip() or "some amount"
         lines.append(
@@ -284,10 +295,23 @@ def _summarize_group(group) -> str | None:
     if status == "pending_match":
         c = group[0]
         if c["flag"] == "invoice_request_auto_sent":  # good news, not a warning (ADR-0030)
-            return (
-                f"✅ #{c['id']} {c['txn_merchant']}: invoice request sent — "
-                f"${abs(c['txn_amount']):.2f} ({c['txn_date']})"
-            )
+            to = invoice_matching._lookup_vet_email(c["txn_merchant"])
+            head = f"✅ #{c['id']} {c['txn_merchant']}: invoice request sent{' to ' + to if to else ''}"
+            if len(group) == 1:
+                return f"{head} — ${abs(c['txn_amount']):.2f} ({c['txn_date']})"
+            # Grouped by merchant+flag, so one message can stand for several
+            # emails; naming only the first hid four of five (2026-12-21).
+            lines = [
+                f"✅ {c['txn_merchant']}: {len(group)} invoice requests sent{' to ' + to if to else ''}"
+            ]
+            lines += [f" • #{m['id']} ${abs(m['txn_amount']):.2f} ({m['txn_date']})" for m in group]
+            return "\n".join(lines)
+        if c["flag"] == INVOICE_REQUEST_NEEDS_OK:
+            lines = [
+                f"📭 Email required: {c['txn_merchant']}, no invoice found. Request it from the vet?"
+            ]
+            lines += [f" • #{m['id']} ${abs(m['txn_amount']):.2f} ({m['txn_date']})" for m in group]
+            return "\n".join(lines)
         # everything else here is flagged-but-unmatched: surface the flag verbatim
         lines = [f"⚠ {c['txn_merchant']} — {c['flag']}", "Affected charges:"]
         lines += [f" • #{m['id']} ${abs(m['txn_amount']):.2f} ({m['txn_date']})" for m in group]
@@ -478,6 +502,8 @@ def notify_claim_states(send_fn=None) -> None:
             continue  # not actually blocked, nothing to tell Justin about
         groups.setdefault(_batch_key(claim), []).append(claim)
 
+    asked_pet: list[tuple[int, str]] = []
+    asked_request: list[list] = []  # one entry per vet prompt sent
     for group in groups.values():
         changed = any(
             c["status"] != c["telegram_notified_status"] or c["flag"] != c["telegram_notified_flag"]
@@ -502,6 +528,10 @@ def notify_claim_states(send_fn=None) -> None:
             markup = commands._action_buttons(
                 {"kind": "assign_pet", "claim_id": lead["id"]}
             )  # assign pet first
+            asked_pet.append((lead["id"], lead["txn_merchant"]))
+        elif claim_status._action_kind_from_row(lead) == "request_invoice":
+            markup = commands.request_buttons([c["id"] for c in group])
+            asked_request.append(group)
         elif _needs_condition(lead) and lead["pet_id"]:
             markup = commands._action_buttons(
                 {"kind": "set_condition", "claim_id": lead["id"], "pet_id": lead["pet_id"]}
@@ -530,6 +560,14 @@ def notify_claim_states(send_fn=None) -> None:
                     "UPDATE vet_claims SET telegram_notified_status = ?, telegram_notified_flag = ? WHERE id = ?",
                     (c["status"], c["flag"], c["id"]),
                 )
+
+    cards = commands.same_vet_pet_cards(asked_pet)
+    if len(asked_request) > 1:  # one vet's prompt already carries Request all
+        cards += commands.every_vet_request_cards(
+            [(c["id"], c["txn_merchant"]) for group in asked_request for c in group]
+        )
+    for card in cards:
+        send(card["text"], card["buttons"])
 
 
 def _pending_claims():
@@ -644,7 +682,19 @@ def nudge_stale_actions() -> dict:
     from . import claim_card, claim_status
 
     actions = claim_status.pending_actions()
-    stale = [a for a in actions if a["actionable"] and a["age_days"] >= config.ACTION_NUDGE_DAYS]
+    # "Not sure, leave it" on a pet is an answer, so it is not nagged about until
+    # the visit nears the one-year claim limit, when leaving it costs the claim.
+    stale = [
+        a
+        for a in actions
+        if a["actionable"]
+        and a["age_days"]
+        >= (
+            config.INFO_REQUEST_DEADLINE_DAYS - 60
+            if a["flag"] == claim_forms.PET_LEFT_FLAG
+            else config.ACTION_NUDGE_DAYS
+        )
+    ]
     if not stale:
         return {"sent": False, "stale": 0}
     oldest = stale[0]
@@ -725,45 +775,91 @@ def nudge_unanswered_vet_requests(send_fn=None) -> dict:
     return {"sent": True, "outstanding": len(outstanding), "text": text}
 
 
-def _maybe_send_invoice_request(claim) -> None:
-    if claim["invoice_request_sent_at"] or claim["draft_id"]:
-        return  # already sent, or a legacy draft still awaiting Justin (ADR-0030 doesn't touch those)
-    txn_date = datetime.fromisoformat(claim["txn_date"]).replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - txn_date < timedelta(days=config.INVOICE_MATCH_WINDOW_DAYS):
-        return
+INVOICE_REQUEST_NEEDS_OK = "invoice_request_needs_ok"
+_REQUEST_LOCK = threading.Lock()
 
-    now = datetime.now(timezone.utc).isoformat()
+
+def _maybe_send_invoice_request(claim) -> None:
+    """Marks a claim with no invoice as "email required". Sends nothing: the
+    email goes only through `request_invoices`, once Justin has tapped Request
+    (ADR-0030 amendment, 2026-12-21: "let me confirm which ones should be
+    requested"). notify_claim_states turns the flag into one prompt per vet."""
+    if claim["invoice_request_sent_at"] or claim["draft_id"] or claim["flag"]:
+        return  # already sent, a legacy draft still awaiting Justin, or flagged for another reason
+    invoice_matching._flag_claim(claim["id"], INVOICE_REQUEST_NEEDS_OK)
+
+
+def _request_from_vet(claims: list) -> str:
+    """One email to one vet for all of `claims`, and the line that reports it.
+    Every claim in it moves together; another vet's failure never touches them."""
+    ids = ", ".join(f"#{c['id']}" for c in claims)
     try:
-        sent_message_id = invoice_matching.send_invoice_request(claim)
+        sent_message_id = invoice_matching.send_invoice_request(claims)
     except Exception as exc:  # noqa: BLE001 — a failed send must not look like success
-        logger.exception("invoice request send failed for claim %s", claim["id"])
-        with db.get_connection() as conn:
-            conn.execute(
-                "UPDATE vet_claims SET flag = ?, updated_at = ? WHERE id = ?",
-                (f"invoice request send failed: {exc}", now, claim["id"]),
-            )
-        return
+        logger.exception("invoice request send failed for claims %s", ids)
+        for c in claims:
+            invoice_matching._flag_claim(c["id"], f"invoice request send failed: {exc}")
+        return f"⚠️ {ids}: not sent ({exc})"
 
     if sent_message_id is None:
-        with db.get_connection() as conn:
-            conn.execute(
-                "UPDATE vet_claims SET flag = ?, updated_at = ? WHERE id = ?",
-                (
-                    "no vet email on file — cannot send invoice request, add merchant contact manually",
-                    now,
-                    claim["id"],
-                ),
+        for c in claims:
+            invoice_matching._flag_claim(
+                c["id"],
+                "no vet email on file — cannot send invoice request, add merchant contact manually",
             )
-        return
+        return f"{ids}: no vet email on file. Send /vetemail {claims[0]['id']} <address>"
 
     # 'invoice_request_auto_sent' is deliberately absent from notify_claim_states'
-    # pending_match exclusion list below (ADR-0030) — it IS the notify
-    # trigger. Never add it to that list.
+    # pending_match exclusion list (ADR-0030). It is recorded as already notified
+    # here because the tap's own reply says it was sent, to whom and for what.
+    now = datetime.now(timezone.utc).isoformat()
     with db.get_connection() as conn:
-        conn.execute(
-            "UPDATE vet_claims SET flag = ?, invoice_request_sent_at = ?, updated_at = ? WHERE id = ?",
-            ("invoice_request_auto_sent", now, now, claim["id"]),
+        conn.executemany(
+            "UPDATE vet_claims SET flag = 'invoice_request_auto_sent', invoice_request_sent_at = ?, "
+            "updated_at = ?, telegram_notified_status = status, "
+            "telegram_notified_flag = 'invoice_request_auto_sent' WHERE id = ?",
+            [(now, now, c["id"]) for c in claims],
         )
+    to = invoice_matching._lookup_vet_email(claims[0]["txn_merchant"])
+    return f"✉️ Invoice request sent to {to} for {ids}"
+
+
+def request_invoices(claim_ids: list[int]) -> list[str]:
+    """The Request tap: one email per vet, covering every tapped claim there
+    (Justin, 2026-12-22: "3 for one vet, 2 for another. It should send off 2
+    emails"). Grouped by address, not merchant text: the bank spells one clinic
+    several ways. One result line per email."""
+    wanted = set(claim_ids)
+    results = []
+    by_vet: dict[str, list] = {}
+    # Serialised so a second tap, arriving while the first is still sending,
+    # re-reads the claims and finds them already requested.
+    with _REQUEST_LOCK:
+        for claim in _pending_claims():
+            if claim["id"] not in wanted:
+                continue
+            wanted.discard(claim["id"])
+            if claim["invoice_request_sent_at"]:
+                results.append(
+                    f"#{claim['id']}: already requested {claim['invoice_request_sent_at'][:10]}"
+                )
+                continue
+            if claim["draft_id"]:
+                results.append(f"#{claim['id']}: a request is already in your Gmail drafts")
+                continue
+            try:
+                to = invoice_matching._lookup_vet_email(claim["txn_merchant"])
+            except Exception as exc:  # noqa: BLE001 — one vet's lookup must not stop the others
+                logger.exception("vet email lookup failed for claim %s", claim["id"])
+                invoice_matching._flag_claim(claim["id"], f"invoice request send failed: {exc}")
+                results.append(f"⚠️ #{claim['id']}: not sent ({exc})")
+                continue
+            # No address: keep vets apart, each needs its own /vetemail.
+            key = parseaddr(to)[1].lower() if to else claim["txn_merchant"]
+            by_vet.setdefault(key, []).append(claim)
+        results += [_request_from_vet(claims) for claims in by_vet.values()]
+    results += [f"#{i}: not waiting on an invoice" for i in sorted(wanted)]
+    return results
 
 
 def _latest_event_id() -> int:

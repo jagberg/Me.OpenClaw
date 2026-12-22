@@ -161,19 +161,27 @@ Confirmed live: a human-hospital forward passed the previous check on a short ge
 - **THEN** it is not treated as a candidate and no extraction is spent on it
 
 ### Requirement: Request the invoice from the vet when none is found, then keep rechecking
-When a vet-flagged transaction has been `pending_match` past the match window, the system SHALL send an email to the vet requesting the invoice, using the `vet_contacts` override address where present. This is the one email type this capability is permitted to send directly rather than draft (CLAUDE.md hard-rule exception, scoped to this call site only, override confirmed by Justin 2026-08-11). Rechecking SHALL continue from the original transaction date onward on every later pass.
+When no invoice is found for a vet-flagged transaction, the system SHALL mark the claim as needing an email and ask Justin on Telegram. Once he taps Request, the system SHALL send one email per vet address, listing every tapped visit there, using the `vet_contacts` override address where present. Nothing SHALL be sent without that tap (ADR-0030 amendments, 2026-12-21 and 2026-12-22). This is the one email type this capability is permitted to send directly rather than draft (CLAUDE.md hard-rule exception, scoped to this call site only, override confirmed by Justin 2026-08-11). Rechecking SHALL continue from the original transaction date onward on every later pass.
 
 Where no vet email is on file the claim SHALL be flagged as such rather than silently skipped — that flag is actionable via the vet-email command. Where the send itself fails (network, auth, API error), the claim SHALL be flagged with the failure reason rather than left looking untouched — a failed send is never a silent no-op.
 
 Claims already sitting at the legacy `invoice_request_drafted` flag (created before this requirement changed) are unaffected: they keep going through the pre-existing draft-and-manually-send flow until Justin sends or the flag changes some other way.
 
-#### Scenario: Pending-match transaction ages past the window
-- **WHEN** a `pending_match` transaction has no matching email after the match window elapses
-- **THEN** the invoice-request email is sent directly to the vet, and the claim is flagged and timestamped as sent — no draft is created, nothing is left for Justin to review or send
+#### Scenario: No invoice is found
+- **WHEN** a scan finds no matching email for a `pending_match` transaction
+- **THEN** the claim is flagged as email required and Telegram offers a Request button, and no email is sent
+
+#### Scenario: Several claims at two vets are requested in one tap
+- **WHEN** Justin taps Request for three claims at one vet and two at another
+- **THEN** exactly two emails are sent, each listing only that vet's visits, and all five claims are flagged and timestamped as sent
+
+#### Scenario: The same request is tapped twice
+- **WHEN** a Request button is tapped again after its email was sent
+- **THEN** no further email is sent and the reply says when it was requested
 
 #### Scenario: The send itself fails
 - **WHEN** an invoice-request email is due and the Gmail API call to send it raises
-- **THEN** the claim is flagged with the failure reason, not left silently unflagged, and no partial/successful state is recorded
+- **THEN** that vet's claims are flagged with the failure reason and offered the Request button again, no sent state is recorded for them, and other vets' requests are unaffected
 
 #### Scenario: Vet replies with the invoice
 - **WHEN** a new email arrives from the vet after a request was sent

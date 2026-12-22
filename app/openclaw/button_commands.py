@@ -30,4 +30,5 @@ BUTTON_COMMANDS = (
     "merge",
     "reject",
     "item",
+    "request",
 )

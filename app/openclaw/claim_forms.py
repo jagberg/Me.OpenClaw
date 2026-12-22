@@ -212,8 +212,11 @@ def _shared_fields(pet, continuation: bool | None) -> dict:
 def _charge(invoice: dict, transaction) -> float:
     """What goes on the claim form: the claimable subtotal (routine-care items
     excluded), not the bank charge — the charge is only the ceiling (it can
-    include card surcharge and non-claimable items)."""
+    include card surcharge and non-claimable items). Capped at the invoice total
+    for rows stored before `claimable_amount` capped itself."""
     if invoice.get("claimable_amount") is not None:
+        if invoice.get("amount") is not None:
+            return min(invoice["claimable_amount"], invoice["amount"])
         return invoice["claimable_amount"]
     if invoice.get("amount") is not None:
         return invoice["amount"]
@@ -586,7 +589,20 @@ def set_condition_text(claim_id: int, condition_text: str) -> dict:
             (condition_text, datetime.now(timezone.utc).isoformat(), claim_id),
         )
     process_claim(claim_id)
-    return {"ok": True, "message": f"Claim #{claim_id} condition set: {condition_text}"}
+    with db.get_connection() as conn:
+        after = conn.execute(
+            "SELECT status, flag FROM vet_claims WHERE id = ?", (claim_id,)
+        ).fetchone()
+    # Say what happens next: "condition set" alone left Justin guessing whether
+    # anything was still needed.
+    message = f"✅ Claim #{claim_id} condition set: {condition_text}"
+    if after["status"] == "drafted":
+        message += "\n📧 Claim drafted in Gmail. Check it, send it, then tap Mark sent."
+    elif after["status"] == "pending_match":
+        message += "\n⏳ Waiting for the invoice."
+    elif after["flag"]:
+        message += f"\n⚠️ Still blocked: {after['flag']}"
+    return {"ok": True, "message": message}
 
 
 def assign_pet(claim_id: int, pet_id: int) -> dict:
@@ -603,7 +619,7 @@ def assign_pet(claim_id: int, pet_id: int) -> dict:
             "UPDATE vet_claims SET pet_id = ?, updated_at = ? WHERE id = ?",
             (pet_id, datetime.now(timezone.utc).isoformat(), claim_id),
         )
-    return {"ok": True, "message": f"Claim #{claim_id} assigned to {pet['name']}."}
+    return {"ok": True, "message": f"✅ Claim #{claim_id} assigned to {pet['name']}."}
 
 
 # Pre-submission only. Anything later is already with the insurer, where a
@@ -891,6 +907,11 @@ def process_and_report(claim_id: int) -> dict:
     }
 
 
+# Justin tapped "Not sure, leave it": still unassigned and never drafted, but the
+# tick must not turn it back into the question he already answered.
+PET_LEFT_FLAG = "pet not known, left for now"
+
+
 def process_claim(claim_id: int, continuation: bool | None = True) -> None:
     """Advances a claim from 'matched' to 'drafted' if pet/process/condition/invoice
     fields are all present; otherwise flags what's missing and stays at 'matched'
@@ -914,7 +935,8 @@ def process_claim(claim_id: int, continuation: bool | None = True) -> None:
         # awaiting pet attribution — flag it so the claim is visible (Telegram
         # sends the pet keyboard for matched claims with no pet) instead of
         # sitting silent until someone checks the dashboard
-        _flag(claim_id, "pet not identified — tap a pet to assign")
+        if claim["flag"] != PET_LEFT_FLAG:
+            _flag(claim_id, "pet not identified — tap a pet to assign")
         return
 
     if not pet["claim_process_defined"]:

@@ -264,24 +264,11 @@ def _action_keyboard(action: dict) -> InlineKeyboardMarkup | None:
     builders is how a tap from an action card came to behave differently from
     the same tap on the alert the pipeline pushes, and it is the shape this
     codebase has been bitten by five times.
-
-    **One deliberate, temporary divergence.** `set_condition` also gets an
-    "Other" button here, because typing a new condition is free text and a
-    `command` button cannot carry it. The gateway equivalent needs a plugin to
-    conditionally claim an inbound text message — task 0.10, answered 2026-08-02
-    (`before_dispatch` exists and claims) but not yet built. Until it is, the
-    PTB path keeps the button and the gateway path says to reply. Delete this
-    branch when 12.2 lands, not before: dropping it early loses the only way to
-    enter a condition Justin has never used.
     """
     buttons = commands._action_buttons(action)
     rows = [
         [InlineKeyboardButton(b["label"], callback_data=f"cmd:{b['command']}")] for b in buttons
     ]
-    if action["kind"] == "set_condition":
-        rows.append(
-            [InlineKeyboardButton("✏️ Other", callback_data=f"condother:{action['claim_id']}")]
-        )
     return InlineKeyboardMarkup(rows) if rows else None
 
 

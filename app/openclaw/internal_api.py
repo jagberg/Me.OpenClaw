@@ -627,7 +627,11 @@ async def command(
                 str(target), card["text"], buttons=card.get("buttons") or None
             )
 
-    cards = outcome["cards"]
+    # pending_flows builds {"prompt": ...}; every sender below reads "text".
+    cards = [
+        c if c.get("png") is not None or "text" in c else {**c, "text": c.get("prompt", "")}
+        for c in outcome["cards"]
+    ]
     if target is None:
         failed.append("no registered chat")
     elif cards and gateway_client.using_http_route():
@@ -761,6 +765,12 @@ async def telegram_claim(
         return JSONResponse({"error": "invalid json"}, status_code=400)
 
     username, text = body.get("username"), body.get("text") or ""
+    # Gateway 2026.12's before_dispatch event carries the sender's numeric id,
+    # not a username. In a DM that id IS the registered chat id.
+    sender = "".join(ch for ch in str(body.get("sender_id") or "") if ch.isdigit())
+    registered = db.registered_chat_id()
+    if sender and registered is not None and sender == str(registered):
+        username = username or config.TELEGRAM_USERNAME
     if not commands_is_authorized(username):
         # Not this app's user. Claim nothing and say so — the gateway can do
         # what it likes with a stranger's message, but no flow of Justin's may
@@ -773,7 +783,9 @@ async def telegram_claim(
             "reason": "unauthorized",
         }
 
-    chat_id = body.get("chat_id") or db.registered_chat_id()
+    # The registered chat first: flows are keyed on it (commands.username_chat),
+    # and the gateway's conversation id may arrive channel-qualified.
+    chat_id = db.registered_chat_id() or body.get("chat_id")
     # No ack here: `message_received` fires earlier and covers every inbound
     # message including commands, so acking in both places would react twice.
     #
@@ -782,7 +794,7 @@ async def telegram_claim(
     # together cover the inbound side without double-writing either kind.
     inbound_id = tee_inbound(correlation, text, username, chat_id=chat_id)
     try:
-        card = pending_flows.claim_text(chat_id, text)
+        card = pending_flows.claim_text(chat_id, text, body.get("reply_to_body"))
     except Exception as exc:  # noqa: BLE001 — fail open, loudly
         settle_inbound(inbound_id, str(exc))
         logger.error(
@@ -805,13 +817,24 @@ async def telegram_claim(
             "claimed": False,
         }
     logger.info("pending flow claimed a message correlation=%s", correlation)
+    reply, buttons = card.get("text") or card.get("prompt") or "", card.get("buttons") or []
+    if buttons:
+        # The hook can only answer with text, so a card with buttons is sent from
+        # here. Failing that, the text still goes back and says so.
+        from . import gateway_client
+
+        try:
+            gateway_client.send_message(str(chat_id), reply, buttons=buttons)
+            reply = ""
+        except Exception as exc:  # noqa: BLE001
+            logger.error("claim card did not send correlation=%s: %s", correlation, exc)
+            reply += "\n⚠️ The buttons did not send. Try /actions."
     return {
         "status": "ok",
         "route": "telegram/claim",
         "correlation_id": correlation,
         "claimed": True,
-        "reply": card.get("text") or card.get("prompt") or "",
-        "buttons": card.get("buttons") or [],
+        "reply": reply,
     }
 
 

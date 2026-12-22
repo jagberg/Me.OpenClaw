@@ -66,6 +66,8 @@ def record(
         # Loud, not stored. A proposal nothing can execute would sit in the
         # table looking pending forever and its button would do nothing.
         raise ValueError(f"unknown proposal action: {action!r}")
+    if claim_id is not None:
+        supersede(action, claim_id)
     with db.get_connection() as conn:
         cur = conn.execute(
             "INSERT INTO pending_proposals (origin, action, claim_id, task_id, arg, label, created_at) "
@@ -81,6 +83,20 @@ def record(
             ),
         )
         return int(cur.lastrowid)
+
+
+SUPERSEDED = "superseded"
+
+
+def supersede(action: str, claim_id: int) -> None:
+    """Close open proposals a newer answer replaces, so an old Confirm button
+    cannot undo it. By 2026-12-22 one claim had four open "assign Aari" cards."""
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE pending_proposals SET confirmed_at = ?, result = ? "
+            "WHERE action = ? AND claim_id = ? AND confirmed_at IS NULL",
+            (_now(), SUPERSEDED, action, int(claim_id)),
+        )
 
 
 def get(proposal_id: int) -> dict | None:
@@ -105,6 +121,12 @@ def commit(proposal_id: int) -> dict:
     proposal = get(proposal_id)
     if proposal is None:
         return {"ok": False, "message": f"Proposal #{proposal_id} not found — nothing was changed."}
+    if proposal["result"] == SUPERSEDED:
+        return {
+            "ok": False,
+            "message": f"That card is out of date: claim #{proposal['claim_id']} has a newer "
+            "answer. Nothing was changed. Send /actions for the current cards.",
+        }
     if proposal["confirmed_at"]:
         # Single-use. Telegram redelivers, and a double tap on a mark-sent would
         # be a second Petcover submission for one set of invoices.

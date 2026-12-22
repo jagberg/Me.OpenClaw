@@ -120,7 +120,7 @@ The system SHALL let the authorized user set or update a vet merchant's contact 
 - **THEN** it is replaced, not duplicated
 
 ### Requirement: Interactive condition entry
-When a claim is blocked needing a condition, the notification SHALL show the invoice line items and offer the pet's previously-used conditions as one-tap buttons, an "Other" button prompting free-text, and — when the invoice has more than one line item — a per-item split option. The message SHALL NOT tell Justin to use the dashboard.
+When a claim is blocked needing a condition, the notification SHALL show the invoice line items and offer the conditions claimed for that pet in the last 12 months as one-tap buttons, a "New condition" button prompting free-text, and — when the invoice has more than one line item — a per-item split option. The message SHALL NOT tell Justin to use the dashboard.
 
 `callback_data` carries an index into the re-queried condition list rather than the text itself, because condition text can exceed Telegram's 64-byte callback limit.
 
@@ -129,8 +129,15 @@ When a claim is blocked needing a condition, the notification SHALL show the inv
 - **THEN** that condition is applied and the claim proceeds through the fill/draft flow
 
 #### Scenario: New condition typed
-- **WHEN** Justin taps "Other" and replies with text
+- **WHEN** Justin taps "New condition" and replies with text
 - **THEN** the replied text becomes the claim's condition
+
+### Requirement: "Not sure" is an accepted answer to the pet question
+When a matched claim has no pet, the question SHALL offer a "Not sure, leave it" button beside the pets. Choosing it SHALL leave the claim unassigned and undrafted, SHALL stop the notification and the daily nudge from asking again, and SHALL keep the claim in `/actions` where a pet can still be assigned. The daily nudge SHALL include it again within 60 days of the one-year claim limit.
+
+#### Scenario: Justin is not sure which pet
+- **WHEN** Justin taps "Not sure, leave it" on a matched claim
+- **THEN** no pet is recorded, no Petcover draft is made, later ticks do not ask again, and the claim is still listed in `/actions`
 
 ### Requirement: Per-item condition split
 For an invoice covering more than one condition, the system SHALL let Justin assign a condition per line item (tap a past one, type a new one, or mark it not-claimable), then group items by condition into one claim-form row each with amounts summed per condition. If the line items carry no extracted amounts, the system SHALL refuse rather than fill $0 rows.
@@ -356,13 +363,13 @@ Each line SHALL carry the claim id, the pet, the clinic's name and email, the do
 - **THEN** the line still names the claim, pet, clinic and dates, and says the document is unstated rather than omitting the claim
 
 ### Requirement: Notification when the invoice-request email is sent
-When `invoice-matching`'s send-invoice-request path sends an email to the vet, the system SHALL push a single Telegram notification per claim/batch stating that the request was sent, using the same once-per-state dedup as other claim notifications. The message SHALL NOT carry a warning marker and SHALL NOT attach an action button — there is nothing for Justin to do, this is informational.
+When `invoice-matching`'s send-invoice-request path sends an email to the vet, the reply to Justin's Request tap SHALL state the address and the claims covered, one line per email, and SHALL count as that state's notification so the next tick does not repeat it. The message SHALL NOT carry a warning marker and SHALL NOT attach an action button — there is nothing for Justin to do, this is informational.
 
 This is a deliberate narrowing of the existing "flagged `pending_match` claims notify" behavior: a claim whose invoice-request is merely *drafted* (the legacy manual-send path) remains excluded as noise, since nothing is actionable until Justin sends it himself; a claim whose invoice-request has actually been *sent* is a distinct, notify-worthy event.
 
-#### Scenario: Invoice request sent after a CSV upload triggers the scan
-- **WHEN** a CSV upload's claim scan causes a `pending_match` claim to age past the match window and its invoice-request email is sent
-- **THEN** a Telegram message is pushed stating the request was sent, with no warning marker and no button
+#### Scenario: Requests sent after a CSV upload
+- **WHEN** Justin taps Request for claims a CSV upload created
+- **THEN** the reply states which vet was emailed and for which claims, and the next tick does not say it again
 
 #### Scenario: A legacy drafted request stays silent
 - **WHEN** a `pending_match` claim is flagged `invoice_request_drafted` (created before this requirement existed)

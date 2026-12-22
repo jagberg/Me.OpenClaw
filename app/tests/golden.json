@@ -1,0 +1,154 @@
+{
+  "test_ceiling_match_and_remainder": {
+    "rule": "Bank charge is a ceiling, not an equality target (ADR-0007)",
+    "sha256": "42efa33a65873720"
+  },
+  "test_pick_invoice_from_bulk_reply_uses_ceiling_and_invoice_date": {
+    "rule": "Ceiling + invoice-date gates pick the right invoice from a bulk reply (ADR-0007)",
+    "sha256": "1204ddb54ac71a48"
+  },
+  "test_claimable_amount_filters_routine_care": {
+    "rule": "Claim form carries the claimable subtotal, non-claimable lines removed",
+    "sha256": "a4f74ffa92653dcb"
+  },
+  "test_no_module_substitutes_the_invoice_total_for_a_claimable_subtotal": {
+    "rule": "Never substitute the invoice total for the claimable subtotal",
+    "sha256": "704e57c0940b4bd0"
+  },
+  "test_no_expectation_is_computed_without_a_recorded_claimable_subtotal": {
+    "rule": "No payment expectation without a recorded claimable subtotal",
+    "sha256": "9444187272f9bd76"
+  },
+  "test_visit_ledger_expected_after_excess_and_settled_actual": {
+    "rule": "Petcover pays 65% after the $150 excess, bounded by the cap",
+    "sha256": "20c0f4cb9c78feda"
+  },
+  "test_visit_ledger_splits_condition_excess_per_condition": {
+    "rule": "Excess applies per condition",
+    "sha256": "f9735339a578a39f"
+  },
+  "test_settlement_within_tolerance_no_flag": {
+    "rule": "Settlement check A: Petcover arithmetic within tolerance is not flagged",
+    "sha256": "e685d3074b4e9dbf"
+  },
+  "test_assessment_difference_is_a_separate_flag_from_arithmetic": {
+    "rule": "Settlement check B (assessed amount) is separate from check A",
+    "sha256": "56abf605115698ca"
+  },
+  "test_a_serial_letter_attaches_by_the_amount_it_states": {
+    "rule": "A serial is routed by the amount the letter states, never by ordering",
+    "sha256": "a9e8715cc811481d"
+  },
+  "test_a_guessed_serial_is_recorded_as_a_guess": {
+    "rule": "An unrouted serial is recorded as a guess, not as fact",
+    "sha256": "efc6f979ed3218c2"
+  },
+  "test_reference_regex_does_not_match_bare_policy_number": {
+    "rule": "The policy number is never read as a claim reference",
+    "sha256": "a11e30496c96ba28"
+  },
+  "test_policy_number_is_never_read_as_a_reference": {
+    "rule": "The policy number is never read as a claim reference",
+    "sha256": "620144fea43f0b86"
+  },
+  "test_every_live_serial_format": {
+    "rule": "Every Petcover reference/serial format seen live is recognised",
+    "sha256": "59b40548d9ff7391"
+  },
+  "test_batch_claims_correlate_and_learn_reference_together": {
+    "rule": "Claims sharing a draft move together (batch = one submission)",
+    "sha256": "77b7744a677c1ee1"
+  },
+  "test_the_deadline_is_anchored_on_treatment_not_on_the_bank_charge": {
+    "rule": "The one-year deadline runs from treatment, not the bank charge",
+    "sha256": "88f0620f2e856c86"
+  },
+  "test_no_module_outside_claim_status_writes_the_status_column": {
+    "rule": "claim_status.apply_event is the only writer of status (ADR-0022)",
+    "sha256": "8cb5da1ee39a5c18"
+  },
+  "test_apply_event_refuses_an_undeclared_transition_and_flags_it": {
+    "rule": "An undeclared status move is refused and flagged, never applied",
+    "sha256": "0ab4dbcb44ced42e"
+  },
+  "test_nothing_but_the_one_named_exception_can_send_mail_and_no_tool_offers_to": {
+    "rule": "Only send_invoice_request may send mail (ADR-0030)",
+    "sha256": "4157df7f8eb83f82"
+  },
+  "test_maybe_send_invoice_request_success_sets_flag_and_timestamp": {
+    "rule": "An invoice request is sent only after Justin taps Request (ADR-0030 amendment)",
+    "sha256": "6305cb085d6d3ced"
+  },
+  "test_petcover_letters_are_never_taken_by_the_task_ingest": {
+    "rule": "Petcover letters are never consumed by task capture (processed_emails lockout)",
+    "sha256": "3796e1b8239b3fe1"
+  },
+  "test_gmail_ingest_skips_a_currently_owed_clinic_reply_without_marking_it": {
+    "rule": "A clinic reply owed to a claim is skipped AND left unmarked",
+    "sha256": "28d5912602d3916d"
+  },
+  "test_an_html_only_email_yields_its_table_not_a_snippet": {
+    "rule": "HTML-only mail is read in full, never degraded to the snippet",
+    "sha256": "6d59e342e6542056"
+  },
+  "test_netbank_csv_overlap_across_formats_does_not_reimport": {
+    "rule": "CSV dedupe by count per (date, amount), across export formats (ADR-0033)",
+    "sha256": "6adae0ce7838eccc"
+  },
+  "test_a_vet_refund_is_flagged_but_never_becomes_a_claim": {
+    "rule": "A refund (credit) never becomes a claim",
+    "sha256": "9080bbb72de8a2a0"
+  },
+  "test_split_guards_refuse_rather_than_guess_or_over_claim": {
+    "rule": "A per-pet split refuses rather than guesses or over-claims",
+    "sha256": "15744030e3db334f"
+  },
+  "test_replied_to_claim_id_refuses_to_guess": {
+    "rule": "A reply's target claim is never guessed",
+    "sha256": "56809a19566cf302"
+  },
+  "test_a_pending_condition_flow_claims_the_next_typed_message_and_then_releases": {
+    "rule": "A typed condition is stored verbatim, no model in between",
+    "sha256": "83bd993acae19a9c"
+  },
+  "test_flow_an_upload_searches_email_and_marks_what_it_cannot_find": {
+    "rule": "Flow 1: a CSV upload scans email; what it cannot find is marked email required, and nothing is sent",
+    "sha256": "cd6df13fb4ff397d"
+  },
+  "test_flow_three_claims_at_one_vet_and_two_at_another_send_two_emails": {
+    "rule": "Flow 2: one invoice-request email per vet address, however many claims (ADR-0030)",
+    "sha256": "9f13a91642faca6a"
+  },
+  "test_flow_one_vets_failed_email_never_marks_or_blocks_another": {
+    "rule": "Flow 2: a failed request is visible, retryable, and never affects another vet's",
+    "sha256": "6f88cc63ff54191f"
+  },
+  "test_flow_an_arriving_invoice_is_matched_and_takes_only_a_printed_pet": {
+    "rule": "Flow 3: an arriving invoice matches its own charge; the pet comes from print or from Justin, never a guess",
+    "sha256": "96e5a948229f777e"
+  },
+  "test_flow_not_sure_leaves_the_pet_open_without_asking_again": {
+    "rule": "Flow 3: \"not sure\" about the pet is an answer: no re-asking, no draft, still visible",
+    "sha256": "3a490008856383e0"
+  },
+  "test_flow_condition_choices_are_the_last_year_plus_a_typed_new_one": {
+    "rule": "Flow 4: conditions offered are that pet's last 12 months plus a free-text new one",
+    "sha256": "1b374d7c29f8d4b0"
+  },
+  "test_flow_a_complete_claim_is_drafted_for_petcover_and_justin_sends_it": {
+    "rule": "Flow 5: a complete claim becomes a Gmail draft; only Justin sends it",
+    "sha256": "93a38b7d5acc8ee1"
+  },
+  "test_one_tap_assigns_every_claim_from_the_vet_and_asks_each_condition_once": {
+    "rule": "One tap assigns every claim from a vet, then each condition is asked once",
+    "sha256": "f919a9a645a4d49b"
+  },
+  "test_a_condition_is_only_ever_justins_own_words": {
+    "rule": "A condition is only ever Justin's own words, never the model's",
+    "sha256": "2a9e506b9bbc5eb8"
+  },
+  "test_a_claim_never_exceeds_its_invoice_total": {
+    "rule": "A claim never exceeds its invoice total",
+    "sha256": "31edeb19ff1e4c10"
+  }
+}

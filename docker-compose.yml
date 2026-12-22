@@ -164,7 +164,13 @@ services:
       # does not write them. `media/inbound`, a sibling directory, is therefore
       # part of the writable gateway_state volume, which is what an inbound
       # Telegram document needs to stage into (csv-upload-via-telegram, 2026-08).
-      - media_outbox:/home/node/.openclaw/media/outbox:ro
+      #
+      # MOVED 2026-12-21 to media/outbound/claims. Gateway 2026.12.15 narrowed
+      # the plugin send path's allowlist to <stateDir>/media/outbound (its only
+      # "managed" media subdir) and refused every card under media/outbox with
+      # "Local media path is not under an allowed directory". A subdirectory of
+      # outbound keeps outbound itself on the writable state volume.
+      - media_outbox:/home/node/.openclaw/media/outbound/claims:ro
       # The deploy scripts, read-only, so `deploy.ps1` can run
       # scripts/gateway_cron.sh through `docker compose exec` -- cron jobs are
       # added via the RUNNING gateway's RPC (`cron.add`), so unlike the pre-boot

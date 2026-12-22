@@ -485,6 +485,16 @@ def _build_impls(proposals: list, user_text: str = "") -> dict:
     def propose_set_condition(condition_text, pet=None, reference=None, claim_id=None):
         if not condition_text or not condition_text.strip():
             return "No condition text supplied. Ask the user what condition to record — never invent one."
+        # The prompt rule alone failed live (2026-12-22): "This is a new
+        # condition" became a proposal for "Dental disease and extractions".
+        # So the words must be his, checked against the message log.
+        said = " ".join(user_text.casefold().split())
+        if said and " ".join(condition_text.casefold().split()) not in said:
+            return (
+                "REFUSED, nothing proposed: that condition is not in Justin's own words. Do not "
+                "reword, expand or infer one from the invoice. Ask him which condition it is, and "
+                "tell him he can tap New condition on the claim's card (/actions) and type it."
+            )
         rows = _find_claims(pet=pet, reference=reference, claim_id=claim_id)
         target, why = _single_target(rows)
         label = _label(target) + f" → condition: {condition_text}" if target else None

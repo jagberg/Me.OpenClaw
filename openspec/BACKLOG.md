@@ -69,6 +69,16 @@ Note the premise was also wrong: #7's draft was never gone (verified live — dr
 
 The repair needs a decision first: **where does the rate-limit state live when the ledger is unreachable?** An in-memory counter loses the restart-can't-re-spam property that `ops_alerts` was chosen for. Alternatives include a file-backed counter under `/data`, an unbounded-but-narrow exception for this one kind, or an external `/health` poller (which would have caught it, since `/health` itself fails without the DB — ADR-0015's Alternative 3 rejected a Docker healthcheck for not restarting anything, which is not an argument against polling).
 
+### Pin the gateway image instead of `:latest`?
+*Opened 2026-12-19 after the first macOS deploy. Capability: `openclaw-gateway-runtime`.*
+
+`docker-compose.yml` uses `ghcr.io/openclaw/openclaw:latest`, and `deploy.*` pulls. The first Mac deploy therefore silently moved the gateway 2026.7.1 → 2026.12.15, which broke the seed (retired `heartbeat` key), the app's CLI identity (needed `doctor --fix` migration to SQLite) and a preflight check, and raised the loaded plugins from 3 to 14. All fixed the same day (`docs/gateway-deploy.md`, "Gateway 2026.12.15 upgrade"). Pinning would make upgrades deliberate. The cost is missing upstream fixes, e.g. for the ADR-0029 hook bug. Not decided.
+
+### Replace the gateway with Meta Muse? (raised 2026-12-19, not decided)
+*Capability: `openclaw-gateway-runtime`.*
+
+Justin asked whether to deprecate the app in favour of Meta Muse, which reportedly gained Gmail/Calendar connectors in December 2026. The view given in-session: keep the app (claim-form filling, the status event log, the serial-by-amount mapping, settlement checks and the no-send rule are code that a general agent would turn into prompt behaviour), and consider Muse only as a replacement for the **gateway**, through `mcp_server.py`. Unverified: whether Muse can call a custom MCP server at all. Unsolved: Muse would have to reach a laptop-hosted API (tunnel + auth), and cron would have to move back to the app or host. Bank and Petcover data would leave the machine. Decision depends on claim volume, which was asked and not answered.
+
 ## Deferred features
 
 ### Claim-draft subjects don't name their claims
@@ -602,11 +612,18 @@ Worth knowing: **the charge date equalled Petcover's stated treatment date on al
   an event type that never had one would guess a value the hard rules forbid.
   Regression test: `test_dashboard_renders_a_claim_linked_unclassified_event_without_settlement_figures`
   in `app/tests/test_core.py`.
-- **`claims-pending-flow`'s condition-entry flow is unverified since the gateway cutover.**
-  ADR-0029 found `before_dispatch` hooks silently never invoke a plugin's handler in gateway
-  2026.7.1; this flow uses the identical mechanism and has not been independently re-checked
-  against a real typed condition since. If it's also broken, condition text is falling through
-  to the chat agent — the exact outcome the hard rules forbid.
+- ~~`claims-pending-flow`'s condition-entry flow is unverified since the gateway cutover.~~
+  **It was broken, as suspected; fixed 2026-12-22** (`api.on`, ADR-0029 amendment).
+- **Claims #9 and #10 carry another vet's invoice (found 2026-12-22).** Two MediPaws charges
+  ($3,147.00 and $2,310.00, Echo) are matched to The Shire Vet's $580.74 invoice that Aari's settled
+  claim #2 already used. Both are blocked on Echo's insurer, so nothing wrong can be sent today.
+  They need `/unmatch` and the real MediPaws invoices. Then find out why the already-claimed and
+  vet checks let the match through: a ceiling rule alone accepts any smaller invoice near the date.
+
+## CSV dedupe keeps the wrong row when same-key rows straddle an overlap (found 2026-12-19)
+*From ADR-0033. Capability: `csv-upload`.*
+
+`import_rows` counts per `(date, amount)` and inserts the *later* file rows for a key. When the DB already holds one of two different same-day, same-cents transactions, and the file lists the held one second, the held one is re-inserted (blocked by `UNIQUE`) and the other is lost. Fix sketch: per key, first consume file rows whose exact merchant is already held, then apply the count to what remains. Across formats the merchant text never matches, so order still decides there. Rare; matters only if the lost row is a vet charge.
 
 ## From vet-invoice-auto-send-notify (archived 2026-08-11)
 

@@ -26,6 +26,14 @@ Telegram document into. Nesting the outbox one level deeper leaves
 accepts it: the check is containment under `<stateDir>/media`, not an exact
 path, so a file under `media/outbox/` is still inside the allowed root.
 
+**Moved again 2026-12-21, to `<stateDir>/media/outbound/claims`.** Gateway
+2026.12.15 changed the send path's allowlist from "anything under
+`<stateDir>/media`" to its *managed* media subdirectories, which is the one
+name `outbound` (`MANAGED_MEDIA_SUBDIRS` in its `sandbox-paths` chunk). Every
+card under `media/outbox` was refused and `/history` stopped arriving. A
+subdirectory of `outbound`, not `outbound` itself, so the gateway can still
+write its own files there.
+
 **Why not widen the allowlist instead.** `media.localRoots` accepts the string
 `"any"`, which disables the check outright. It is one word and it is the whole
 control. The isolation decision (7.0a) is that the gateway cannot see

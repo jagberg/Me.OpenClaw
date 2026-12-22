@@ -606,11 +606,12 @@ def test_condition_prompt_lists_items_and_offers_prior_conditions():
     assert "•" in text  # lists the claimed item(s)
     labels = [b["label"] for b in markup]
     assert "Arthritis" in labels, labels
-    # "Other" is PTB-only until 12.2: a `command` button cannot carry free text.
+    # New condition is on every condition card, in the gateway's own button shape.
+    assert markup[-1]["command"] == f"/mark {cid}", markup
     ptb = telegram_bot._action_keyboard(
         {"kind": "set_condition", "claim_id": cid, "pet_id": pet_id}
     )
-    assert any("Other" in b.text for row in ptb.inline_keyboard for b in row), ptb
+    assert any("New condition" in b.text for row in ptb.inline_keyboard for b in row), ptb
     # tapping the Arthritis button (its index) applies that condition
     conds = telegram_bot.prior_conditions(pet_id)
     _with_stubbed_claim_fill(

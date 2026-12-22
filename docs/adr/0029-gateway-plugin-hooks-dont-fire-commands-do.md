@@ -104,3 +104,34 @@ works when typed. Registering both names makes the gateway warn
 "/upload_tx is duplicated", so only the underscore name is registered.
 Read `/upload-tx` above as `/upload_tx`.
 
+
+## Amendment (2026-12-22): the cause was our API call, not the gateway
+
+The Decision above is wrong about why. `before_dispatch` is a **typed** hook and
+is reached with `api.on("before_dispatch", handler)`. `api.registerHook` accepts
+the same name, lists it as `ready`, and never calls it. Gateway 2026.12 says so
+in a warning at every boot: *"hook event "before_dispatch" is dispatched by the
+typed hook runner only; api.registerHook registrations for it are not invoked.
+Use api.on("before_dispatch", ...) instead."* Nobody read it.
+
+**What it cost.** Typed conditions reached the model from the cutover onwards.
+From gateway 2026.12, commands that carry arguments also take the message path
+instead of the registered handler, and every button tap carries arguments. So on
+2026-12-21 and 22 each pet tap became an AI proposal, each Confirm tap on that
+proposal went to the AI too, and nothing was saved. A first fix on 2026-12-21
+put the right logic in the same dead hook and was deployed without a real tap
+proving it.
+
+**Now.** The plugin registers one `before_dispatch` hook through `api.on`. It
+handles our slash commands and offers every other typed message to the app
+(`/internal/telegram/claim`). The caption-less CSV hook is removed: it never
+fired, and the placeholder text it matched no longer exists. `/upload_tx` stays
+the way to import a CSV.
+
+**Guards.** `check_plugin_hooks` in `scripts/gateway_preflight.py` fails the
+deploy if the gateway logs any hook refusal for this plugin since boot (checked
+against the broken gateway: it fails). `test_the_plugin_uses_the_hook_api_the_gateway_actually_calls`
+fails if `registerHook` comes back.
+
+**Not found:** why gateway 2026.12 skips the registered handler for commands with
+arguments. The hook covers it either way.

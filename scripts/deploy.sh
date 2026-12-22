@@ -23,7 +23,7 @@ dirty=""; [ -n "$(git status --porcelain)" ] && dirty="-dirty"
 export APP_VERSION="$(git rev-parse --short HEAD)+$(git rev-parse --abbrev-ref HEAD)$dirty"
 
 docker compose stop gateway >/dev/null 2>&1 || true
-docker compose pull gateway >/dev/null
+[ -n "${SKIP_PULL:-}" ] || docker compose pull gateway >/dev/null  # SKIP_PULL=1 when the registry stalls (2026-12-21: hung 15 min with the gateway stopped)
 GATEWAY_VERSION="$(docker compose run --rm --no-deps --entrypoint sh gateway -lc 'node openclaw.mjs --version' | grep -v '^\s*$' | tail -1 || true)"
 export GATEWAY_VERSION="${GATEWAY_VERSION:-unknown}"
 
@@ -37,7 +37,7 @@ docker compose run --rm --no-deps \
   --entrypoint sh gateway /seed/gateway_seed.sh
 
 docker compose up -d --build
-docker compose exec -T -u root gateway chown node:node /home/node/.openclaw/media >/dev/null 2>&1 || true
+docker compose exec -T -u root gateway chown node:node /home/node/.openclaw/media /home/node/.openclaw/media/outbound >/dev/null 2>&1 || true
 
 # Poll to a deadline, never sleep-once-probe-once (see deploy.ps1).
 wait_for() {
@@ -47,7 +47,7 @@ wait_for() {
     sleep 5
   done
 }
-app_ok() { curl -sf --max-time 20 http://localhost:8000/health >/tmp/openclaw_app_health.json; }
+app_ok() { curl -sf --max-time 20 http://127.0.0.1:8000/health >/tmp/openclaw_app_health.json; }
 gw_ok() {
   docker compose exec -T gateway node openclaw.mjs health --json 2>/dev/null >/tmp/openclaw_gw_health.json &&
     python3 -c 'import json,sys; sys.exit(0 if json.load(open("/tmp/openclaw_gw_health.json")).get("ok") else 1)'

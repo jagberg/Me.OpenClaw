@@ -1,5 +1,6 @@
 """Runnable smoke checks — not a full suite. Run with: python tests/test_core.py"""
 
+import base64
 import contextlib
 import json
 import os
@@ -20,6 +21,10 @@ os.environ["DATABASE_PATH"] = os.path.join(_tmpdir, "test.db")
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["GROQ_API_KEY"] = ""
 os.environ["OPENAI_API_KEY"] = ""
+# Every model call is stubbed, so the per-minute limiter only makes the suite
+# sit through real 60-second sleeps.
+os.environ["LLM_RATE_LIMIT_PER_MIN"] = "1000"
+os.environ["GEMINI_RATE_LIMIT_PER_MIN"] = "1000"
 # Message-log rows are version-stamped; a known value lets the tests assert it.
 os.environ["APP_VERSION"] = "test-sha+test"
 
@@ -2275,12 +2280,18 @@ def test_send_invoice_request_calls_gmail_send_not_drafts_create():
     original = invoice_matching.gmail_client.build_service
     invoice_matching.gmail_client.build_service = lambda: FakeService()
     try:
-        result = invoice_matching.send_invoice_request(claim)
+        result = invoice_matching.send_invoice_request([claim])
     finally:
         invoice_matching.gmail_client.build_service = original
 
     assert result == "sent-msg-1"
     assert calls["send"] == 1 and calls["drafts_create"] == 0
+
+
+def commands_dispatch(name, args):
+    from openclaw import commands
+
+    return commands.dispatch(name, args, config.TELEGRAM_USERNAME)
 
 
 def test_maybe_send_invoice_request_success_sets_flag_and_timestamp():
@@ -2293,13 +2304,21 @@ def test_maybe_send_invoice_request_success_sets_flag_and_timestamp():
         cid = _insert_pending_claim(conn, "AUTOSEND VET", -90.0, "2020-01-01")
     claim = _matched_row(cid)
 
+    sends = []
     original = invoice_matching.send_invoice_request
-    invoice_matching.send_invoice_request = lambda c: "sent-msg-2"
+    invoice_matching.send_invoice_request = lambda c: sends.append(c) or "sent-msg-2"
     try:
+        # Unapproved: nothing is emailed, the claim waits for Justin's Request
+        # tap (ADR-0030 amendment, 2026-12-21).
         pipeline._maybe_send_invoice_request(claim)
+        assert sends == [], "an invoice request must not go out without a Request tap"
+        assert _matched_row(cid)["flag"] == pipeline.INVOICE_REQUEST_NEEDS_OK
+        out = commands_dispatch("request", str(cid))
+        assert "sent to" in out["text"], out
     finally:
         invoice_matching.send_invoice_request = original
 
+    assert len(sends) == 1
     row = _matched_row(cid)
     assert row["flag"] == "invoice_request_auto_sent"
     assert row["invoice_request_sent_at"] is not None
@@ -2314,7 +2333,6 @@ def test_maybe_send_invoice_request_failure_flags_visibly_never_silent():
         conn.execute("DELETE FROM vet_claims")
         conn.execute("DELETE FROM bank_transactions")
         cid = _insert_pending_claim(conn, "AUTOSEND FAIL VET", -90.0, "2020-01-01")
-    claim = _matched_row(cid)
 
     original = invoice_matching.send_invoice_request
 
@@ -2323,7 +2341,7 @@ def test_maybe_send_invoice_request_failure_flags_visibly_never_silent():
 
     invoice_matching.send_invoice_request = boom
     try:
-        pipeline._maybe_send_invoice_request(claim)
+        pipeline.request_invoices([cid])
     finally:
         invoice_matching.send_invoice_request = original
 
@@ -2356,6 +2374,64 @@ def test_notify_pushes_once_when_invoice_request_auto_sent():
     assert "invoice request sent" in sent[0] and f"#{cid}" in sent[0]
     assert "⚠" not in sent[0], "sending is good news, not a warning"
     assert markups[0] is None, "nothing for Justin to tap — informational only"
+
+
+def test_grouped_invoice_request_notice_names_every_claim():
+    """Same vet + same flag group into one message; it must list every claim
+    emailed, not just the first (2026-12-21: five sent, one named)."""
+    from openclaw import pipeline
+
+    db.init_db()
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM vet_claims")
+        conn.execute("DELETE FROM bank_transactions")
+        ids = [
+            _insert_pending_claim(conn, "GROUP SENT VET", amount, date)
+            for amount, date in ((-55.0, "2026-06-01"), (-66.0, "2026-06-02"))
+        ]
+        conn.execute(
+            "UPDATE vet_claims SET flag = 'invoice_request_auto_sent', invoice_request_sent_at = ?",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
+
+    sent = []
+    pipeline.notify_claim_states(send_fn=lambda text, markup=None: sent.append(text))
+    assert len(sent) == 1, sent
+    assert "2 invoice requests sent" in sent[0], sent
+    assert all(f"#{i}" in sent[0] for i in ids), sent
+
+
+def test_no_invoice_prompts_request_buttons_and_upload_lists_new_claims():
+    """Claims with no invoice wait for a Request tap: one prompt per vet with a
+    button per claim plus Request all, and the upload reply lists every new
+    claim with its invoice/condition state (2026-12-21)."""
+    from openclaw import netbank_csv, pipeline
+
+    db.init_db()
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM vet_claims")
+        conn.execute("DELETE FROM bank_transactions")
+        ids = [
+            _insert_pending_claim(conn, "PROMPT VET", amount, date)
+            for amount, date in ((-40.0, "2026-06-01"), (-80.0, "2026-06-02"))
+        ]
+        conn.execute("UPDATE vet_claims SET flag = ?", (pipeline.INVOICE_REQUEST_NEEDS_OK,))
+
+    sent = []
+    pipeline.notify_claim_states(send_fn=lambda text, markup=None: sent.append((text, markup)))
+    assert len(sent) == 1, sent
+    text, buttons = sent[0]
+    assert "no invoice found" in text and all(f"#{i}" in text for i in ids), text
+    commands_ = [b["command"] for b in buttons]
+    assert commands_ == [
+        f"/request {ids[0]}",
+        f"/request {ids[1]}",
+        f"/request {ids[0]},{ids[1]}",
+    ], commands_
+
+    listing = netbank_csv._new_claims_text(ids[0] - 1)
+    assert listing.startswith("2 new vet transaction(s):"), listing
+    assert "❌ No invoice yet" in listing and "🩺 For: condition not set" in listing, listing
 
 
 def test_notify_stays_silent_for_legacy_drafted_flag():
@@ -10876,6 +10952,549 @@ def test_the_phantom_db_raises_instead_of_answering():
     # Not over-broad: a real Windows path is the normal case and must still open.
     db._refuse_phantom(r"C:\Code\Me.OpenClaw\app\data\openclaw.db")
     db._refuse_phantom("./data/openclaw.db")
+
+
+def test_vetemail_by_claim_id_saves_the_banks_spelling_and_unblocks_the_request():
+    """/vetemail <claim id> <email> keys the contact on the claim's own merchant
+    text -- the exact string the lookup matches -- and clears the flag that
+    stopped the invoice request, so the next tick sends it (2026-12-21: the new
+    NetBank export spelled "The Shire Vet", the saved contact did not match)."""
+    from openclaw import commands, invoice_matching
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM vet_contacts")
+        cid = _insert_claim(conn, 1, "2026-11-19", status="pending_match", merchant="The Shire Vet")
+        conn.execute(
+            "UPDATE vet_claims SET flag = 'no vet email on file — cannot send invoice request, "
+            "add merchant contact manually' WHERE id = ?",
+            (cid,),
+        )
+    assert "no vet email" in commands._invoice_lines(cid)[1], commands._invoice_lines(cid)
+
+    out = commands.dispatch("vetemail", f"{cid} admin@shire.test", config.TELEGRAM_USERNAME)
+    assert "1 claim(s)" in out["text"], out
+    assert invoice_matching._lookup_vet_email("The Shire Vet") == "admin@shire.test"
+    with db.get_connection() as conn:
+        assert (
+            conn.execute("SELECT flag FROM vet_claims WHERE id = ?", (cid,)).fetchone()[0] is None
+        )
+
+    bad = commands.dispatch("vetemail", f"{cid} not-an-address", config.TELEGRAM_USERNAME)
+    assert bad["text"].startswith("Usage"), bad
+
+
+def test_claim_card_lines_say_invoice_email_and_condition():
+    from openclaw import commands
+
+    _fresh_db()
+    invoice = json.dumps(
+        {
+            "items": [
+                {"description": "Consult", "amount": 90.0},
+                {"description": "Dental extraction", "amount": 400.0},
+                {"description": "Anaesthesia", "amount": 300.0},
+                {"description": "X-ray", "amount": 150.0},
+                {"description": "Discount", "amount": -20.0},
+            ]
+        }
+    )
+    with db.get_connection() as conn:
+        with_invoice = _insert_claim(conn, 1, "2026-09-01", status="matched", invoice_data=invoice)
+        without = _insert_claim(
+            conn, 1, "2026-11-19", status="pending_match", condition="Ear infection"
+        )
+        conn.execute(
+            "UPDATE vet_claims SET invoice_request_sent_at = '2026-12-21T01:00:00+00:00' WHERE id = ?",
+            (without,),
+        )
+    lines = commands._invoice_lines(with_invoice)
+    assert lines[0] == "📄 Invoice received: Dental extraction, Anaesthesia, X-ray (+1 more)", lines
+    assert lines[-1] == "🩺 For: condition not set", lines
+    lines = commands._invoice_lines(without)
+    assert lines[0] == "❌ No invoice yet", lines
+    assert lines[1].startswith("✉️ Invoice request emailed") and "2026-12-21" in lines[1], lines
+    assert lines[-1] == "🩺 For: Ear infection", lines
+
+
+def test_pet_tap_asks_for_condition_with_new_option():
+    """After a pet is assigned, the reply asks for the condition: past ones as
+    buttons plus New condition, which arms the typed-reply flow (2026-12-21)."""
+    from openclaw import commands, pending_flows
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        cid = _insert_claim(conn, None, "2026-11-19", status="matched", merchant="The Shire Vet")
+    pet = db.list_pet_names()[0]
+    out = commands.dispatch("pet", f"{cid} {pet}", config.TELEGRAM_USERNAME)
+    assert out["cards"], out
+    card = out["cards"][0]
+    assert f"#{cid} assigned to {pet}" in card["text"], card
+    assert f"What condition is claim #{cid} for?" in card["text"], card
+    assert card["buttons"][-1]["command"] == f"/mark {cid}", card["buttons"]
+    assert out["text"] == "", "the confirmation rides on the card, not after it"
+
+    out = commands.dispatch("mark", str(cid), config.TELEGRAM_USERNAME)
+    assert "Type the condition" in out["text"], out
+    reply = pending_flows.claim_text(commands.username_chat(config.TELEGRAM_USERNAME), "Arthritis")
+    assert reply is not None, "the typed reply must be consumed by the condition flow"
+    with db.get_connection() as conn:
+        assert (
+            conn.execute("SELECT condition_text FROM vet_claims WHERE id = ?", (cid,)).fetchone()[0]
+            == "Arthritis"
+        )
+
+
+def test_one_tap_assigns_every_claim_from_the_vet_and_asks_each_condition_once():
+    """2026-12-22: five visits, five pet taps, five Confirm taps, nothing saved."""
+    from openclaw import commands, pipeline
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        ids = [
+            _insert_claim(conn, None, d, status="matched", merchant="The Shire Vet")
+            for d in ("2026-10-02", "2026-10-23", "2026-10-30")
+        ]
+        conn.execute("UPDATE vet_claims SET flag = 'pet not identified — tap a pet to assign'")
+        conn.execute("UPDATE pets SET claim_process_defined = 1")
+        conn.execute("UPDATE bank_transactions SET vet_flag = 1")
+    pet = db.list_pet_names()[0]
+    joined = ",".join(map(str, ids))
+
+    sent = []
+    pipeline.notify_claim_states(send_fn=lambda text, markup=None: sent.append((text, markup)))
+    group = [m for t, m in sent if "claims need a pet" in t]
+    assert group and group[0][0]["command"] == f"/pet {joined} {pet}", sent
+    assert any("claims need a pet" in c.get("text", "") for c in commands.actions_cards())
+
+    out = commands.dispatch("pet", f"{joined} {pet}", config.TELEGRAM_USERNAME)
+    asked = [c for c in out["cards"] if "What condition" in c["text"]]
+    assert len(asked) == 3, out
+    with db.get_connection() as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) c FROM vet_claims WHERE pet_id IS NULL").fetchone()["c"]
+            == 0
+        )
+
+    sent.clear()
+    pipeline.notify_claim_states(send_fn=lambda text, markup=None: sent.append((text, markup)))
+    assert not sent, f"the tick asked the same question again: {sent}"
+
+
+def test_a_condition_is_only_ever_justins_own_words():
+    """2026-12-22: he replied "This is a new condition" to a SET CONDITION card
+    with no button for one. The model proposed "Dental disease and extractions"."""
+    from openclaw import agent, commands, pending_flows, proposals
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        cid = _insert_claim(conn, 1, "2026-09-01", status="matched")
+    buttons = commands._action_buttons({"kind": "set_condition", "claim_id": cid, "pet_id": 1})
+    assert buttons[-1]["command"] == f"/mark {cid}", "no way to give a condition he has not used"
+
+    queued = []
+    impls = agent._build_impls(queued, "This is a new condition")
+    answer = impls["propose_set_condition"]("Dental disease and extractions", claim_id=cid)
+    assert answer.startswith("REFUSED") and not queued, (answer, queued)
+    impls = agent._build_impls(queued, f"set #{cid} to  Dental Disease please")
+    impls["propose_set_condition"]("dental disease", claim_id=cid)
+    assert len(queued) == 1, queued
+
+    # A reply to the card is kept word for word, behind one Save tap.
+    ask = f"⚠️ SET CONDITION\nClaim #{cid} · Vet · $10.00"
+    card = pending_flows.claim_text(9001, "Cracked molar", ask)
+    pid = int(card["buttons"][0]["command"].split()[1])
+    assert proposals.get(pid)["arg"] == "Cracked molar", card
+    assert pending_flows.claim_text(9001, "what is on the invoice?", ask) is None
+    assert pending_flows.claim_text(9001, "Cracked molar", f"🐾 ASSIGN PET\nClaim #{cid}") is None
+
+    # An answer closes the older card, so its Confirm cannot overwrite it.
+    commands.dispatch("mark", f"{cid} Arthritis", config.TELEGRAM_USERNAME)
+    stale = proposals.commit(pid)
+    assert stale["ok"] is False and "out of date" in stale["message"], stale
+    with db.get_connection() as conn:
+        assert (
+            conn.execute("SELECT condition_text FROM vet_claims WHERE id = ?", (cid,)).fetchone()[0]
+            == "Arthritis"
+        )
+
+
+def test_new_condition_does_not_claim_a_message_typed_much_later():
+    from openclaw import pending_flows
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        cid = _insert_claim(conn, 1, "2026-09-01", status="matched")
+    pending_flows.start_condition(9002, cid)
+    with db.get_connection() as conn:
+        conn.execute("UPDATE pending_flows SET updated_at = '2026-01-01T00:00:00+00:00'")
+    assert pending_flows.claim_text(9002, "any news from the vet?") is None
+
+
+def test_a_claim_never_exceeds_its_invoice_total():
+    """Claim #31, 2026-12-22: extraction read a $62.50 line twice, so the items
+    summed to $1,298.00 on a $1,235.50 invoice."""
+    from openclaw import claim_forms, claim_status, invoice_matching
+
+    invoice = {
+        "amount": 1235.5,
+        "items": [
+            {"description": "Dental", "amount": 1235.5},
+            {"description": "Misc", "amount": 62.5},
+        ],
+    }
+    assert invoice_matching.claimable_amount(invoice) == 1235.5
+    stored = {**invoice, "claimable_amount": 1298.0}
+    assert claim_status.claimable_subtotal(stored) == (1235.5, True)
+    assert claim_forms._charge(stored, {"amount": -1235.5}) == 1235.5
+
+
+def test_the_plugin_uses_the_hook_api_the_gateway_actually_calls():
+    src = (Path(__file__).resolve().parent.parent / "gateway-plugin" / "index.js").read_text(
+        encoding="utf-8"
+    )
+    assert 'api.on("before_dispatch"' in src
+    assert "api.registerHook(" not in src, "registerHook never fires before_dispatch (ADR-0029)"
+
+
+# --- the claim flow, step by step (Justin, 2026-12-22) ------------------------
+#
+# CSV -> scan email -> email required -> one request per vet -> invoice arrives
+# -> which pet -> which condition -> Petcover draft. Each step has a golden test.
+
+
+@contextlib.contextmanager
+def _flow_world(emails=()):
+    """A tick with Gmail, the LLM and the pollers faked. `emails` is a list of
+    (id, invoices); yields what was sent to vets and what Telegram was shown."""
+    from types import SimpleNamespace
+
+    from openclaw import pipeline
+
+    world = SimpleNamespace(emails=list(emails), sent=[], cards=[], fail_to=None)
+
+    class Call:
+        def __init__(self, fn):
+            self.execute = fn
+
+    class Messages:
+        def list(self, userId, q, maxResults):
+            return Call(lambda: {"messages": [{"id": i} for i, _ in world.emails]})
+
+        def get(self, userId, id, format, **kw):
+            return Call(lambda: {"id": id, "labelIds": [], "payload": {}})
+
+        def send(self, userId, body):
+            def go():
+                raw = base64.urlsafe_b64decode(body["raw"]).decode()
+                if world.fail_to and world.fail_to in raw:
+                    raise RuntimeError("Gmail API down")
+                world.sent.append(raw)
+                return {"id": f"sent-{len(world.sent)}"}
+
+            return Call(go)
+
+    service = SimpleNamespace(users=lambda: SimpleNamespace(messages=Messages))
+    gmail = invoice_matching.gmail_client
+    fakes = [
+        (gmail, "build_service", lambda: service),
+        (gmail, "full_message_text", lambda service, message: message["id"]),
+        (
+            invoice_matching,
+            "_invoices_for_email",
+            lambda email_id, text: next(inv for i, inv in world.emails if i == email_id),
+        ),
+        (claim_forms, "ensure_invoice_file", lambda claim: None),
+        (pipeline, "_watchdog_telegram_polling", lambda: False),
+        (pipeline, "_ensure_gmail_auth", lambda: True),
+        (pipeline.reminders, "sweep_due", lambda: None),
+        (pipeline, "poll_vet_replies", lambda: None),
+        (pipeline, "poll_petcover_status", lambda: None),
+        (pipeline, "notify_split_proposals", lambda: None),
+        (
+            pipeline.notify,
+            "send_text",
+            lambda text, buttons=None: world.cards.append((text, buttons or [])),
+        ),
+    ]
+    originals = [(obj, name, getattr(obj, name)) for obj, name, _ in fakes]
+    for obj, name, fake in fakes:
+        setattr(obj, name, fake)
+    try:
+        yield world
+    finally:
+        for obj, name, original in originals:
+            setattr(obj, name, original)
+
+
+def _flow_days(*ago):
+    today = datetime.now(timezone.utc).date()
+    return [(today - timedelta(days=n)).isoformat() for n in ago]
+
+
+def _flow_claims(conn, rows):
+    """(merchant, amount, date) rows as claims waiting for a Request tap."""
+    ids = [_insert_pending_claim(conn, m, a, d) for m, a, d in rows]
+    conn.execute("UPDATE vet_claims SET flag = 'invoice_request_needs_ok'")
+    conn.execute("UPDATE bank_transactions SET vet_flag = 1")  # already classified
+    for merchant, email in (
+        ("FLOW SHIRE VET", "admin@shire.example"),
+        ("FLOW SHIRE VETERINARY NSW", "Shire <ADMIN@shire.example>"),
+        ("FLOW KINGS VET", "info@kings.example"),
+    ):
+        conn.execute(
+            "INSERT OR REPLACE INTO vet_contacts (merchant, email) VALUES (?, ?)", (merchant, email)
+        )
+    return ids
+
+
+def test_flow_an_upload_searches_email_and_marks_what_it_cannot_find():
+    """Step 1-2: the upload itself runs the scan. Nothing found means "email
+    required" on every claim, one prompt per vet, one button for all of them,
+    and no email until that button is tapped."""
+    _fresh_db()
+    days = _flow_days(20, 15, 10, 9, 8)
+    vets = ["FLOW SHIRE VET"] * 3 + ["FLOW KINGS VET"] * 2
+    csv_text = "".join(
+        f'{d[8:]}/{d[5:7]}/{d[:4]},"-{40 + i}.00","{vet}",""\n'
+        for i, (d, vet) in enumerate(zip(days, vets))
+    )
+    with _flow_world() as world:
+        reply = netbank_csv.ingest_upload(csv_text)
+    with db.get_connection() as conn:
+        rows = conn.execute("SELECT id, status, flag FROM vet_claims ORDER BY id").fetchall()
+    assert [(r["status"], r["flag"]) for r in rows] == [
+        ("pending_match", "invoice_request_needs_ok")
+    ] * 5, [tuple(r) for r in rows]
+    assert "5 new vet transaction(s)" in reply and reply.count("Email required") == 5, reply
+    assert world.sent == [], "nothing is emailed before Justin taps Request"
+    prompts = [t for t, _ in world.cards if t.startswith("📭 Email required")]
+    assert len(prompts) == 2, world.cards
+    text, buttons = world.cards[-1]
+    ids = {r["id"] for r in rows}
+    assert "one email to each vet" in text, text
+    assert {int(i) for i in buttons[0]["command"].split()[1].split(",")} == ids, buttons
+
+
+def test_flow_three_claims_at_one_vet_and_two_at_another_send_two_emails():
+    """Step 3: "Let's just say there's 3 for one vet, 2 for another. It should
+    send off 2 emails." Grouped by address, because the bank spells one clinic
+    two ways. A repeated tap sends nothing more."""
+    _fresh_db()
+    d = _flow_days(20, 15, 10, 9, 8)
+    with db.get_connection() as conn:
+        ids = _flow_claims(
+            conn,
+            [
+                ("FLOW SHIRE VET", -41.0, d[0]),
+                ("FLOW SHIRE VET", -42.0, d[1]),
+                ("FLOW SHIRE VETERINARY NSW", -43.0, d[2]),
+                ("FLOW KINGS VET", -44.0, d[3]),
+                ("FLOW KINGS VET", -45.0, d[4]),
+            ],
+        )
+    joined = ",".join(map(str, ids))
+    with _flow_world() as world:
+        out = commands_dispatch("request", joined)["text"]
+        again = commands_dispatch("request", joined)["text"]
+    assert len(world.sent) == 2, world.sent
+    shire = next(m for m in world.sent if "admin@shire.example" in m)
+    kings = next(m for m in world.sent if "info@kings.example" in m)
+    assert all(a in shire for a in ("$41.00", "$42.00", "$43.00")) and "$44.00" not in shire, shire
+    assert all(a in kings for a in ("$44.00", "$45.00")) and "$41.00" not in kings, kings
+    assert "Aari or Echo" in shire, "an unknown pet is never named as a fact"
+    assert out.count("Invoice request sent to") == 2 and again.count("already requested") == 5, (
+        again
+    )
+    with db.get_connection() as conn:
+        rows = conn.execute("SELECT flag, invoice_request_sent_at s FROM vet_claims").fetchall()
+    assert all(r["flag"] == "invoice_request_auto_sent" and r["s"] for r in rows)
+
+
+def test_flow_one_vets_failed_email_never_marks_or_blocks_another():
+    """Step 3, failure half: the vet that was emailed is recorded, the one that
+    was not says so and offers the button again."""
+    _fresh_db()
+    d = _flow_days(9, 8)
+    with db.get_connection() as conn:
+        shire, kings = _flow_claims(
+            conn, [("FLOW SHIRE VET", -41.0, d[0]), ("FLOW KINGS VET", -44.0, d[1])]
+        )
+    with _flow_world() as world:
+        world.fail_to = "admin@shire.example"
+        out = commands_dispatch("request", f"{shire},{kings}")["text"]
+    assert f"#{shire}: not sent (Gmail API down)" in out, out
+    failed, sent = _matched_row(shire), _matched_row(kings)
+    assert failed["invoice_request_sent_at"] is None and sent["invoice_request_sent_at"], out
+    assert claim_status._action_kind_from_row(failed) == "request_invoice", "no way to retry"
+
+
+def test_flow_an_arriving_invoice_is_matched_and_takes_only_a_printed_pet():
+    """Step 4: the vet answers two requests in one email. The next tick matches
+    each invoice to its own charge. The one that prints a patient gets that
+    pet; the other is asked about, with a way to say "not sure"."""
+    from openclaw import pipeline
+
+    _fresh_db()
+    d = _flow_days(20, 10)
+    with db.get_connection() as conn:
+        named, unnamed = _flow_claims(
+            conn, [("FLOW SHIRE VET", -41.0, d[0]), ("FLOW SHIRE VET", -90.0, d[1])]
+        )
+        conn.execute(
+            "UPDATE vet_claims SET flag = 'invoice_request_auto_sent', "
+            "invoice_request_sent_at = '2026-01-01T00:00:00+00:00'"
+        )
+    item = [{"description": "Consult", "amount": 41.0}]
+    reply = [
+        {"date": d[0], "amount": 41.0, "patient": "Aari", "invoice_number": "F1", "items": item},
+        {"date": d[1], "amount": 90.0, "patient": None, "invoice_number": "F2", "items": item},
+    ]
+    with _flow_world([("flow-reply", reply)]) as world:
+        pipeline.run_once()
+    assert _matched_row(named)["status"] == _matched_row(unnamed)["status"] == "matched"
+    assert json.loads(_matched_row(named)["invoice_data"])["invoice_number"] == "F1"
+    with db.get_connection() as conn:
+        aari = conn.execute("SELECT id FROM pets WHERE name = 'Aari'").fetchone()["id"]
+    assert _matched_row(named)["pet_id"] == aari
+    assert _matched_row(unnamed)["pet_id"] is None, "an unprinted pet is never guessed"
+    text, buttons = next((t, b) for t, b in world.cards if "Which pet is it for?" in t)
+    assert f"Invoice in for claim #{unnamed}" in text, text
+    offered = [b["command"] for b in buttons]
+    assert f"/pet {unnamed} Aari" in offered and offered[-1] == f"/pet {unnamed} unsure", offered
+    assert world.sent == []
+
+
+def test_flow_not_sure_leaves_the_pet_open_without_asking_again():
+    """Step 4, "just leave it because I'm not sure": no pet is set, no draft is
+    made, the tick and the daily nudge stop asking, and it can still be answered
+    later. The nudge returns near the one-year limit, when silence costs money."""
+    from openclaw import claim_card, pipeline
+
+    _fresh_db()
+    recent, old = _flow_days(30, 320)
+    with db.get_connection() as conn:
+        a = _insert_claim(conn, None, recent, status="matched", condition="Arthritis")
+        b = _insert_claim(conn, None, old, status="matched", condition="Arthritis")
+        conn.execute("UPDATE vet_claims SET flag = 'pet not identified — tap a pet to assign'")
+        conn.execute("UPDATE bank_transactions SET vet_flag = 1")
+    nudges = []
+    original = pipeline.notify.send_card, claim_card.render_actions_summary
+    pipeline.notify.send_card = lambda caption, png: nudges.append(caption)
+    claim_card.render_actions_summary = lambda actions, shown: b""
+    try:
+        with _flow_world() as world:
+            assert "Left without a pet" in commands_dispatch("pet", f"{a} unsure")["text"]
+            commands_dispatch("pet", f"{b} unsure")
+            pipeline.run_once()
+            assert world.cards == [], "the tick asked a question already answered"
+            assert pipeline.nudge_stale_actions()["stale"] == 1, "only the near-expiry one"
+            assert f"#{b}" in nudges[0], nudges
+    finally:
+        pipeline.notify.send_card, claim_card.render_actions_summary = original
+    assert _matched_row(a)["status"] == "matched" and _matched_row(a)["pet_id"] is None
+    assert a in {x["claim_id"] for x in claim_status.pending_actions()}, "still visible"
+    commands_dispatch("pet", f"{a} Aari")
+    assert _matched_row(a)["pet_id"] is not None
+
+
+def test_flow_condition_choices_are_the_last_year_plus_a_typed_new_one():
+    """Step 5: once the pet is known, offer the conditions claimed for that pet
+    in the last 12 months, then New condition, which takes the next message
+    word for word."""
+    from openclaw import commands, pending_flows
+
+    _fresh_db()
+    recent, ancient, now_ = _flow_days(200, 500, 5)
+    with db.get_connection() as conn:
+        pets = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM pets").fetchall()}
+        conn.execute("UPDATE pets SET claim_process_defined = 1 WHERE name = 'Aari'")
+        _insert_claim(conn, pets["Aari"], recent, condition="Arthritis")
+        _insert_claim(conn, pets["Aari"], ancient, condition="Ear infection")
+        _insert_claim(conn, pets["Echo"], recent, condition="Dermatitis", amount=-60.0)
+        cid = _insert_claim(conn, None, now_, status="matched")
+    card = commands_dispatch("pet", f"{cid} Aari")["cards"][0]
+    assert [b["command"] for b in card["buttons"]] == [f"/mark {cid} Arthritis", f"/mark {cid}"], (
+        card
+    )
+    assert "Type the condition" in commands_dispatch("mark", str(cid))["text"]
+    chat = commands.username_chat(config.TELEGRAM_USERNAME)
+    pending_flows.claim_text(chat, "Grass seed, left paw")
+    assert _matched_row(cid)["condition_text"] == "Grass seed, left paw"
+
+
+def test_flow_a_complete_claim_is_drafted_for_petcover_and_justin_sends_it():
+    """Step 6: pet, condition and invoice on file make a Gmail DRAFT to Petcover.
+    The app never sends it; the claim is sent only when Justin says he sent it."""
+    from openclaw import pipeline
+
+    _fresh_db()
+    day = _flow_days(10)[0]
+    item = {"description": "Consult", "amount": 50.0}
+    with db.get_connection() as conn:
+        aari = conn.execute("SELECT id FROM pets WHERE name = 'Aari'").fetchone()["id"]
+        conn.execute("UPDATE pets SET claim_process_defined = 1 WHERE id = ?", (aari,))
+        cid = _insert_matched_claim(
+            conn,
+            "FLOW SHIRE VET",
+            -50.0,
+            day,
+            pet_id=aari,
+            condition="Arthritis",
+            invoice_path="/data/invoices/flow.pdf",
+        )
+        conn.execute(
+            "UPDATE vet_claims SET invoice_data = ? WHERE id = ?",
+            (
+                json.dumps({"date": day, "amount": 50.0, "services": "Consult", "items": [item]}),
+                cid,
+            ),
+        )
+        conn.execute("UPDATE bank_transactions SET vet_flag = 1")
+    drafts = []
+    originals = claim_forms.fill_petcover_form, claim_forms.create_claim_draft
+    claim_forms.fill_petcover_form = lambda data, path: None
+    claim_forms.create_claim_draft = lambda **kw: drafts.append(kw) or "flow-draft"
+    try:
+        with _flow_world() as world:
+            pipeline.run_once()
+    finally:
+        claim_forms.fill_petcover_form, claim_forms.create_claim_draft = originals
+    assert len(drafts) == 1 and _matched_row(cid)["status"] == "drafted", drafts
+    assert world.sent == [], "a Petcover claim is never sent by the app"
+    text, buttons = world.cards[-1]
+    assert "ready to send" in text and buttons[0]["command"] == f"/mark {cid} sent", world.cards
+    commands_dispatch("mark", f"{cid} sent")
+    assert _matched_row(cid)["status"] == "sent"
+
+
+def test_golden_tests_have_not_changed():
+    """Golden tests pin the domain rules that cost real money or data to learn
+    (Justin, 2026-12-21: "golden tests that shouldn't change"). Each one's
+    source is hashed in tests/golden.json. Editing, renaming or deleting one
+    fails here until golden.json is updated in the same commit -- a deliberate,
+    reviewable act, never a side effect of making a suite pass.
+    Regenerate a hash: python tests/golden.py <test name>"""
+    import ast
+    import hashlib
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "golden.json"), encoding="utf-8") as f:
+        golden = json.load(f)
+    with open(os.path.abspath(__file__), encoding="utf-8") as f:
+        src = f.read()
+    fns = {
+        n.name: ast.get_source_segment(src, n)
+        for n in ast.parse(src).body
+        if isinstance(n, ast.FunctionDef)
+    }
+    problems = []
+    for name, entry in golden.items():
+        if name not in fns:
+            problems.append(f"{name}: deleted or renamed ({entry['rule']})")
+        elif hashlib.sha256(fns[name].encode()).hexdigest()[:16] != entry["sha256"]:
+            problems.append(f"{name}: changed ({entry['rule']})")
+    assert not problems, "golden tests changed:\n  " + "\n  ".join(problems)
 
 
 if __name__ == "__main__":

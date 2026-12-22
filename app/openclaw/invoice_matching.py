@@ -107,7 +107,11 @@ def _unexplained_remainder(invoice_amount: float, txn_amount: float) -> float | 
 def claimable_amount(invoice: dict) -> float | None:
     """Sum of line items that aren't routine/preventive care. Falls back to
     the invoice total when no itemization is available (extraction gave no
-    items); None only when neither exists."""
+    items); None only when neither exists.
+
+    Never more than the invoice total: extraction can read one line twice
+    (claim #31, 2026-12-22: items summed to $1,298.00 on a $1,235.50 invoice),
+    and claiming more than was paid is the one direction that must not happen."""
     items = invoice.get("items") or []
     if not items:
         return invoice.get("amount")
@@ -117,6 +121,8 @@ def claimable_amount(invoice: dict) -> float | None:
         if any(kw in description for kw in NON_CLAIMABLE_KEYWORDS):
             continue
         claimable += float(item.get("amount") or 0)
+    if invoice.get("amount") is not None:
+        claimable = min(claimable, float(invoice["amount"]))
     return round(claimable, 2)
 
 
@@ -148,6 +154,15 @@ INVOICE_REQUEST_BODY = (
     "Hi,\n\n"
     "Please could you send through the invoice for visit on {visit_date} for our dog "
     "{pet} {surname}. The amount was for {amount}.\n\n"
+    "Many thanks in advance,\n\n"
+    "{owner}"
+)
+# Same letter for several visits to one vet (ADR-0030 amendment, 2026-12-22).
+INVOICE_REQUEST_BODY_MANY = (
+    "Hi,\n\n"
+    "Please could you send through the invoices for these visits for our dog "
+    "{pet} {surname}:\n\n"
+    "{visits}\n\n"
     "Many thanks in advance,\n\n"
     "{owner}"
 )
@@ -1138,33 +1153,43 @@ def _lookup_vet_email(merchant: str) -> str | None:
     return headers.get("From")
 
 
-def send_invoice_request(claim) -> str | None:
+def send_invoice_request(claims: list) -> str | None:
     """Sends (ADR-0030: the one permitted send() call site — never any other
-    email type) an email asking the vet for the invoice. Returns None if no
-    vet email is on file yet; raises on a Gmail API failure so the caller can
-    flag it visibly rather than silently no-op."""
-    to = _lookup_vet_email(claim["txn_merchant"])
+    email type) ONE email asking a vet for the invoice of every claim given.
+    The caller groups by vet address: all `claims` must belong to one vet.
+    Returns None if no vet email is on file yet; raises on a Gmail API failure
+    so the caller can flag it visibly rather than silently no-op."""
+    to = _lookup_vet_email(claims[0]["txn_merchant"])
     if not to:
         return None
 
     owner = config.OWNER_NAME or "Justin Goldberg"
     surname = owner.split()[-1]
-    if claim["pet_id"]:
-        with db.get_connection() as conn:
-            pet = conn.execute("SELECT name FROM pets WHERE id = ?", (claim["pet_id"],)).fetchone()
-        pet_name = pet["name"] if pet else "Aari or Echo"
+    with db.get_connection() as conn:
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM pets").fetchall()}
+    pets = [names.get(c["pet_id"]) for c in claims]
+    # One name only when every visit is known to be that pet; never a guess.
+    pet_name = pets[0] if pets[0] and len(set(pets)) == 1 else "Aari or Echo"
+    visits = [
+        (date.fromisoformat(c["txn_date"]).strftime("%d-%b-%Y"), f"${abs(c['txn_amount']):.2f}")
+        for c in claims
+    ]
+    subject = INVOICE_REQUEST_SUBJECT
+    if len(claims) == 1:
+        body = INVOICE_REQUEST_BODY.format(
+            visit_date=visits[0][0], pet=pet_name, surname=surname, amount=visits[0][1], owner=owner
+        )
     else:
-        pet_name = "Aari or Echo"
-    visit_date = date.fromisoformat(claim["txn_date"]).strftime("%d-%b-%Y")
-    body = INVOICE_REQUEST_BODY.format(
-        visit_date=visit_date,
-        pet=pet_name,
-        surname=surname,
-        amount=f"${abs(claim['txn_amount']):.2f}",
-        owner=owner,
-    )
+        subject += "s"
+        lines = [
+            f"- {day}, {amount}" + (f" ({pet})" if pet and pet != pet_name else "")
+            for (day, amount), pet in zip(visits, pets)
+        ]
+        body = INVOICE_REQUEST_BODY_MANY.format(
+            pet=pet_name, surname=surname, visits="\n".join(lines), owner=owner
+        )
     raw = base64.urlsafe_b64encode(
-        f"To: {to}\r\nSubject: {INVOICE_REQUEST_SUBJECT}\r\n\r\n{body}".encode()
+        f"To: {to}\r\nSubject: {subject}\r\n\r\n{body}".encode()
     ).decode()
 
     service = gmail_client.build_service()

@@ -26,14 +26,16 @@ times by second copies.
 
 The gateway hook that makes this possible is `before_dispatch` — *"inspect or
 handle a message before model dispatch; first handler returning
-`{ handled: true }` wins"* — reached from a plugin via `api.registerHook`. It
+`{ handled: true }` wins"* — reached from a plugin via `api.on` (NOT
+`api.registerHook`, which accepts the name and never calls it: ADR-0029). It
 runs **after** command routing, so a slash command still works while a flow is
 pending, which is the reason it beats `inbound_claim` here.
 """
 
 import json
 import logging
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 
 from . import claim_forms, db
 
@@ -42,6 +44,15 @@ logger = logging.getLogger(__name__)
 CONDITION = "condition"
 SPLIT = "split"
 KINDS = (CONDITION, SPLIT)
+
+# A tap on New condition owns the NEXT message, not one typed tomorrow: past
+# this, an unrelated question would be filed as a medical condition.
+FLOW_TTL = timedelta(minutes=30)
+
+# The cards that ask for a condition (commands._action_card_text, condition_card,
+# the /mark prompt, pipeline._summarize_needs_condition). A reply to one is an
+# answer to it.
+_ASKS_CONDITION = re.compile(r"SET CONDITION|What condition|Type the condition", re.I)
 
 
 def _now() -> str:
@@ -69,6 +80,9 @@ def get(chat_id, kind: str) -> dict | None:
     if row is None:
         return None
     out = dict(row)
+    if datetime.now(timezone.utc) - datetime.fromisoformat(out["updated_at"]) > FLOW_TTL:
+        clear(chat_id, kind)
+        return None
     out["state"] = json.loads(out["state"])
     return out
 
@@ -155,7 +169,30 @@ def await_typed_item(chat_id) -> dict:
     return {"prompt": "Reply with the condition for this item:", "force_reply": True}
 
 
-def claim_text(chat_id, text: str) -> dict | None:
+def _reply_to_condition_card(text: str, reply_to: str) -> dict | None:
+    """Justin replied to a card that asks for a condition, without tapping New
+    condition first. His words go on a Save button, verbatim. On 2026-12-22 the
+    same reply ("This is a new condition") reached the model, which proposed
+    "Dental disease and extractions". A question still goes to the agent."""
+    ids = set(re.findall(r"#(\d+)", reply_to or ""))
+    if not _ASKS_CONDITION.search(reply_to or "") or len(ids) != 1 or text.endswith("?"):
+        return None
+    from . import proposals
+
+    claim_id = int(ids.pop())
+    pid = proposals.record(
+        "set_condition", label=f"#{claim_id} condition: {text}", claim_id=claim_id, arg=text
+    )
+    return {
+        "text": f"Save this as the condition for claim #{claim_id}?\n“{text}”",
+        "buttons": [
+            {"label": "✅ Save", "command": f"/confirm {pid}"},
+            {"label": "✏️ Type a different one", "command": f"/mark {claim_id}"},
+        ],
+    }
+
+
+def claim_text(chat_id, text: str, reply_to: str | None = None) -> dict | None:
     """**The** decision: does a pending flow own this message?
 
     `None` means no — the caller passes it on to the agent. Anything else means
@@ -186,6 +223,9 @@ def claim_text(chat_id, text: str) -> dict | None:
         logger.info(
             "pending flow: condition consumed a typed reply for claim #%s", flow["claim_id"]
         )
+        from . import proposals
+
+        proposals.supersede("set_condition", flow["claim_id"])
         return {"text": result["message"]}
 
-    return None
+    return _reply_to_condition_card(text, reply_to) if reply_to else None

@@ -177,7 +177,7 @@ GATEWAY_VERSION = os.environ.get("GATEWAY_VERSION", "")
 # reach `app/data` would undo the isolation the whole design rests on.
 MEDIA_OUTBOX_DIR = os.environ.get("MEDIA_OUTBOX_DIR", "/data/outbox")
 MEDIA_OUTBOX_GATEWAY_DIR = os.environ.get(
-    "MEDIA_OUTBOX_GATEWAY_DIR", "/home/node/.openclaw/media/outbox"
+    "MEDIA_OUTBOX_GATEWAY_DIR", "/home/node/.openclaw/media/outbound/claims"
 )
 
 # Twice-daily Google Drive DB backup (drive_backup.py). Folder ID is from

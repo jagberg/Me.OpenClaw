@@ -288,6 +288,7 @@ _ACTION_COLOURS = {
     "confirm_resolved": ((228, 168, 78), (46, 36, 20)),
     "mark_sent": ((122, 168, 255), (26, 38, 62)),
     "invoice_request_sent": ((177, 148, 255), (40, 34, 64)),
+    "request_invoice": ((177, 148, 255), (40, 34, 64)),
     "assign_pet": ((255, 176, 66), (58, 42, 20)),
     "set_condition": ((255, 176, 66), (58, 42, 20)),
     "dismiss_mismatch": ((150, 158, 175), (44, 48, 58)),

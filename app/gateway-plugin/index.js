@@ -79,6 +79,9 @@ const COMMANDS = [
   // The per-item condition walk. `/item <n>` picks a prior condition,
   // `/item type` waits for free text, `/item skip` marks it unclaimable.
   { name: "item", description: "Answer the current invoice item" },
+  // Request a missing invoice from the vet (ADR-0030 amendment): the email
+  // goes only after this tap.
+  { name: "request", description: "Email the vet for a missing invoice" },
 ];
 
 async function callApp(route, body, correlationId) {
@@ -138,7 +141,10 @@ async function claimCommandMenu(logger) {
     return;
   }
   const body = {
-    commands: [...COMMANDS, ...MENU_ONLY_COMMANDS].map((c) => ({ command: c.name, description: c.description })),
+    // Alphabetical (Justin, 2026-12-21): a menu in registration order reads as random.
+    commands: [...COMMANDS, ...TYPED_COMMANDS, ...MENU_ONLY_COMMANDS]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((c) => ({ command: c.name, description: c.description })),
     scope: { type: "chat", chat_id: Number(CHAT_ID) },
   };
   // The try/catch is load-bearing, not defensive habit. This runs fire-and-forget
@@ -229,124 +235,67 @@ async function reportRegistration(names, logger) {
  * claiming is a condition entry silently going to a model.
  */
 function registerPendingFlowClaim(api) {
-  if (typeof api.registerHook !== "function") {
-    // Loud, not fatal. Without this the condition flow still works on the
-    // PTB path; after the cutover it would silently route to the agent.
-    api.logger?.error?.("claims: api.registerHook is unavailable -- typed condition entry will reach the model");
-    return;
-  }
-  api.registerHook(
-    "before_dispatch",
-    async (event) => {
-      const context = event?.context ?? {};
-      const text = context.text ?? context.message?.text ?? "";
-      if (!text || text.startsWith("/")) return {};
-      const correlation = correlationId("claim", context);
-      try {
-        const { status, text: body } = await callApp(
-          "telegram/claim",
-          {
-            text,
-            username: context.senderUsername ?? context.userName ?? context.username ?? null,
-            chat_id: context.chatId ?? context.conversationId ?? null,
-            // The app acks with a reaction; it needs the id of the message it
-            // is reacting to. A command handler's context has no usable one
-            // (16.2), which is why the ack lives on this path and not there.
-            message_id: context.messageId ?? context.message?.id ?? null,
-          },
-          correlation,
-        );
-        if (status >= 400) return {};
-        const answer = JSON.parse(body);
-        if (!answer?.claimed) return {};
-        return { handled: true, reply: { text: answer.reply || "" } };
-      } catch (err) {
-        api.logger?.error?.(`claims: pending-flow claim check failed, message passed to the agent: ${String(err)}`);
-        return {};
+  const ours = new Set([...COMMANDS, ...TYPED_COMMANDS].map((c) => c.name));
+  // `api.on`, NOT `api.registerHook`. registerHook accepts the name
+  // "before_dispatch" and never calls the handler; the gateway only says so in
+  // a boot warning. That cost four months of typed conditions and, from gateway
+  // 2026.12, every button tap reaching the model (ADR-0029 amendment). The
+  // preflight fails the deploy if that warning is ever logged again.
+  api.on("before_dispatch", async (event, hookCtx) => {
+    // Event shape (2026.12): { content, body, messageId, senderId, channel,
+    // replyToBody, ... }; the second argument carries { conversationId, ... }.
+    const text = String(event?.content ?? event?.body ?? "").trim();
+    if (!text) return undefined;
+    // Justin only. The gateway's allowlist already refuses strangers; this is
+    // the second lock, because runCommand acts as him.
+    const senderId = String(event?.senderId ?? "").match(/\d+/)?.[0];
+    if (senderId && CHAT_ID && senderId !== String(CHAT_ID).match(/\d+/)?.[0]) return undefined;
+    const chatId = hookCtx?.conversationId ?? null;
+
+    // OUR slash commands. This gateway sends a command that carries arguments
+    // (a button tap is always `/verb <id>`) down the message path instead of to
+    // the registered handler. Same app route either way, and no model.
+    const match = text.match(/^\/([a-z_]+)(?:@\S+)?(?:\s+([\s\S]*))?$/i);
+    if (match && ours.has(match[1].toLowerCase())) {
+      const name = match[1].toLowerCase();
+      return { handled: true, text: await runCommand(name, match[2] ?? "", chatId, api.logger) };
+    }
+    if (text.startsWith("/")) return undefined;
+
+    const correlation = correlationId("claim", { messageId: event?.messageId });
+    try {
+      const { status, text: body } = await callApp(
+        "telegram/claim",
+        {
+          text,
+          sender_id: senderId ?? null,
+          chat_id: chatId,
+          message_id: event?.messageId ?? null,
+          reply_to_body: event?.replyToBody ?? null,
+        },
+        correlation,
+      );
+      if (status >= 400) {
+        api.logger?.error?.(`claims: the app refused a claim check (${status}), message passed to the agent`);
+        return undefined;
       }
-    },
-    // Hook names are GLOBAL. A collision pushes an error diagnostic and returns
-    // without registering -- the same silent-ish class as registerCommand's --
-    // so the name is prefixed.
-    { name: "claims-pending-flow", description: "Route a typed reply to the claim flow that is waiting for it" },
-  );
+      const answer = JSON.parse(body);
+      // An empty reply is deliberate: the app already sent the card itself.
+      return answer?.claimed ? { handled: true, text: answer.reply || "" } : undefined;
+    } catch (err) {
+      api.logger?.error?.(`claims: pending-flow claim check failed, message passed to the agent: ${String(err)}`);
+      return undefined;
+    }
+  });
 }
 
-/** Matches the gateway's own placeholder body text for a saved, captionless
- * document (`formatSavedMediaPlaceholder`, telegram-ingress-spool.js) --
- * `<media:document>`, or `<media:document> (N attachments)` for more than
- * one. Read from the gateway's shipped source, not guessed: it carries no
- * filename or path, which is why the handler below locates the staged file
- * itself rather than parsing one out of this string.
- */
-const SAVED_DOCUMENT_PLACEHOLDER_RE = /^<media:document>/;
-
-/**
- * Forward an inbound Telegram document (the NetBank CSV upload, task 6) to
- * the app, and reply with whatever it says -- all inside `before_dispatch`,
- * not `message_received` (task 1.1-1.4's spike, redone against the real
- * gateway rather than its source alone).
- *
- * WHY NOT `message_received`, DESPITE CARRYING `metadata.mediaPath`. Tried
- * first, and measured live: the gateway's own `registerHook` plumbing calls
- * a plugin's internal wrapper as `handler(event, ctx)` -- two positional
- * arguments -- but that wrapper reads `evt.context` off its SOLE parameter,
- * so `ctx` (the object actually carrying `conversationId` etc.) is silently
- * dropped and `evt.context` is `undefined`. The wrapper's own
- * `Object.hasOwn(context, "pluginConfig")` then throws before our handler is
- * ever called, caught by the gateway's own hook-error handler with no
- * visible trace on our side. Confirmed live: a real document staged
- * correctly (media/inbound had the file) and still reached the agent as a
- * chat turn, with zero app-side log activity for the forward that should
- * have happened.
- *
- * UPDATE, after switching to `before_dispatch`: it does not fire either.
- * `openclaw hooks list` reports this hook `ready`, and a real document send
- * produced zero occurrences of it (or of `claims-pending-flow`, its
- * neighbour) anywhere in a 2.2MB gateway log. Staging into `media/inbound`
- * itself is unaffected and confirmed reliable every time -- it is
- * specifically a plugin hook's reaction to the message that this gateway
- * version (2026.7.1) never runs, for either hook this plugin registers on
- * `before_dispatch`. This handler is kept anyway: it costs nothing while it
- * never matches, and would need no changes if a future gateway version
- * fixes the dispatch gap. `registerUploadTxCommand` below is the path that
- * actually works today, because commands are the one dispatch mechanism
- * this project has verified live for months.
- *
- * WHY LOCATE THE FILE RATHER THAN READ A PATH OFF THE EVENT. `before_dispatch`
- * carries no media field at all (confirmed by reading `runBeforeDispatch`'s
- * two argument objects in `dispatch-B9if0XZc.js`), and the placeholder text
- * it DOES carry names no file. But the Telegram ingress step stages the
- * file into `media/inbound/` and constructs that same placeholder text in
- * one synchronous pass before `before_dispatch` ever runs, and this is a
- * single-user bot with no concurrent uploads -- so "the newest file in
- * media/inbound" is the file, not a guess. `mediaPath` metadata would be
- * more precise if a hook actually delivered it; none does.
- *
- * DOUBLES AS THE FALLTHROUGH GUARD (task 6.3): returning `{ handled: true }`
- * from `before_dispatch` is what stops the agent seeing the message at all
- * -- there is no separate suppression step needed once the file is handled
- * inside the hook that can actually say so.
- *
- * FAILS VISIBLY, NOT SILENTLY. Every branch that does not forward the file
- * replies with why -- never a bare "ok" and never nothing, per the hard
- * rule against silent no-ops. Registered SEPARATELY from
- * `claims-pending-flow` (own hook name) so a throw in one cannot take out
- * the other -- `runClaimingHooksList` tries the next handler on error.
- */
 const INBOUND_MEDIA_DIR = "/home/node/.openclaw/media/inbound";
 
 /**
- * The newest staged file in `media/inbound`, or `null`. Shared by both
- * upload paths below -- caption-less (`before_dispatch`) and `/upload-tx`
- * (a real command) -- because neither hook nor command carries a media path
- * (task 1.1-1.4's spike; see `registerDocumentUpload`'s docstring), and this
- * is single-user with no concurrent uploads, so "the newest file" is THE
- * file, not a guess.
- *
- * `maxAgeMs` matters for `/upload-tx` specifically: typed with no
- * attachment, it must not silently reprocess whatever was staged from an
- * earlier, unrelated upload minutes or hours ago.
+ * The newest staged file in `media/inbound`, or `null`. Single user, no
+ * concurrent uploads, so "the newest file" is THE file, not a guess.
+ * `maxAgeMs` stops `/upload_tx` typed with no attachment from re-importing an
+ * earlier, unrelated upload.
  */
 async function findNewestStagedFile(maxAgeMs) {
   const fs = await import("node:fs/promises");
@@ -390,61 +339,12 @@ async function forwardStagedCsv(mediaPath, { username, correlation }) {
   return status >= 400 ? `Upload failed (${status}). ${result}`.slice(0, 3500) : result.slice(0, 3500);
 }
 
-function registerDocumentUpload(api) {
-  if (typeof api.registerHook !== "function") {
-    api.logger?.error?.("claims: api.registerHook is unavailable -- an inbound CSV upload will reach the model as chat");
-    return;
-  }
-  api.registerHook(
-    "before_dispatch",
-    async (event) => {
-      const context = event?.context ?? {};
-      const text = context.text ?? context.message?.text ?? event?.content ?? "";
-      if (!SAVED_DOCUMENT_PLACEHOLDER_RE.test(text)) return {};
-
-      const correlation = correlationId("csv-upload", context);
-      const username = context.senderUsername ?? context.userName ?? context.username ?? null;
-      try {
-        const staged = await findNewestStagedFile(null);
-        if (!staged) {
-          throw new Error(`the placeholder said a document was saved, but ${INBOUND_MEDIA_DIR} is empty`);
-        }
-        const replyText = await forwardStagedCsv(staged.path, { username, correlation });
-        return { handled: true, text: replyText, reply: { text: replyText } };
-      } catch (err) {
-        api.logger?.error?.(`claims: CSV upload forwarding failed: ${String(err)}`);
-        const failText = `Upload failed -- could not read or forward the file: ${String(err)}`.slice(0, 3500);
-        return { handled: true, text: failText, reply: { text: failText } };
-      }
-    },
-    { name: "claims-csv-upload", description: "Forward an inbound document to the app's CSV import route" },
-  );
-}
-
 /**
- * `/upload-tx`: send the CSV first (plain, no caption), then this command
- * to actually import it. Two messages, not one -- Telegram's clients have no
- * way to attach a caption while composing a slash command (measured live),
- * so a command can never carry the file itself.
- *
- * WHY THIS IS THE ONLY RELIABLE PATH. `registerDocumentUpload`'s
- * `before_dispatch` hook -- and, before that, a `message_received` hook --
- * were both measured live to never invoke the plugin's handler at all,
- * despite `openclaw hooks list` reporting both `claims-pending-flow` (this
- * plugin's OTHER before_dispatch hook) and `claims-csv-upload` as
- * `ready`, and despite a full 2.2MB gateway log carrying zero occurrences
- * of either hook's own diagnostic output for a real inbound document. The
- * file itself stages into `media/inbound` reliably every time (confirmed
- * repeatedly) -- it is specifically the plugin's hook-driven reaction to it
- * that this gateway version never runs. Commands are the one dispatch path
- * that has worked throughout this project (mark/pet/resolve/etc, unchanged
- * for months), so this reuses that path instead of a third attempt at a
- * hook. The `before_dispatch` handler above is left in place in case a
- * future gateway version fixes the dispatch gap; it costs nothing while
- * broken since it simply never matches.
- *
- * A generous window (10 minutes) because the two messages are typed
- * separately by a person, not machine-paced.
+ * `/upload_tx`: send the CSV first (plain, no caption), then this command to
+ * import it. Two messages, because Telegram's clients cannot attach a file to a
+ * slash command. The staged file lands in `media/inbound`, and no hook or
+ * command context carries its path, so the handler takes the newest one
+ * (ADR-0029). A 10-minute window, because the two messages are typed by hand.
  */
 /**
  * Typed commands that belong in Justin's menu but are NOT button commands, so
@@ -456,6 +356,15 @@ function registerDocumentUpload(api) {
  * so registering both logs `Plugin command "/upload_tx" is duplicated`.
  */
 const MENU_ONLY_COMMANDS = [{ name: "upload_tx", description: "Import the NetBank CSV just sent" }];
+
+/**
+ * Typed commands forwarded to `/internal/command/<name>` exactly like COMMANDS,
+ * but never emitted by a button, so they stay out of COMMANDS (the preflight
+ * diffs that against BUTTON_COMMANDS). `/vetemail` was a PTB-only command and
+ * was lost at the gateway cutover; until 2026-12-21 the agent answered it by
+ * claiming to have saved an address it had no tool to save.
+ */
+const TYPED_COMMANDS = [{ name: "vetemail", description: "Save a vet's email: /vetemail <claim id> <email>" }];
 
 function registerUploadTxCommand(api) {
   if (typeof api.registerCommand !== "function") {
@@ -719,6 +628,33 @@ function registerSendRoute(api) {
   });
   api.logger?.info?.("claims: in-process send route registered on /api/v1/claims/send");
 }
+/** One command to the app, as text for the chat. Shared by the registered
+ * command handlers and the before_dispatch catch, so both paths behave alike. */
+async function runCommand(name, args, chatId, logger) {
+  const correlation = correlationId(name, null);
+  const stopTyping = startTypingCue(chatId ?? CHAT_ID, logger);
+  try {
+    const { status, text } = await callApp(`command/${name}`, { args: String(args).trim() }, correlation);
+    if (status >= 400) {
+      // Visible failure, never a silent no-op: the tap did nothing and must
+      // say so, or Justin reasonably assumes it worked.
+      return `/${name} failed (${status}). ${text}`.slice(0, 3500);
+    }
+    // The route answers JSON; Justin should see its `result`, not the envelope
+    // (he was shown the raw JSON until 2026-12-21). "Sent N card(s)." is
+    // dropped: the cards themselves are the answer.
+    let result = text;
+    try {
+      result = JSON.parse(text)?.result ?? text;
+    } catch {}
+    return /^Sent \d+ card\(s\)\.$/.test(result) ? "" : String(result).slice(0, 3500);
+  } catch (err) {
+    return `/${name} could not reach the claims app: ${String(err)}`;
+  } finally {
+    stopTyping();
+  }
+}
+
 export default definePluginEntry({
   id: "claims",
   name: "OpenClaw Claims",
@@ -727,32 +663,19 @@ export default definePluginEntry({
   register(api) {
     const registered = [];
 
-    for (const { name, description } of COMMANDS) {
+    for (const { name, description } of [...COMMANDS, ...TYPED_COMMANDS]) {
       api.registerCommand({
         name,
         description,
         acceptsArgs: true,
+        // A command ctx carries no message id, but it does carry the chat:
+        // `channelId`, else the DM's sender. CLAIMS_TELEGRAM_CHAT_ID is the
+        // floor -- one user, one chat.
         handler: async (ctx) => {
-          const args = ctx.args ?? "";
-          const correlation = correlationId(name, ctx);
-          // A command ctx carries no message id, but it does carry the chat:
-          // `channelId`, else the DM's sender. CLAIMS_TELEGRAM_CHAT_ID is the
-          // floor -- one user, one chat.
-          const stopTyping = startTypingCue(
-            ctx.channelId ?? ctx.from ?? ctx.senderId ?? CHAT_ID, api.logger);
-          try {
-            const { status, text } = await callApp(`command/${name}`, { args }, correlation);
-            if (status >= 400) {
-              // Visible failure, never a silent no-op: the tap did nothing and
-              // must say so, or Justin reasonably assumes it worked.
-              return { text: `/${name} failed (${status}). ${text}`.slice(0, 3500) };
-            }
-            return { text: text.slice(0, 3500) };
-          } catch (err) {
-            return { text: `/${name} could not reach the claims app: ${String(err)}` };
-          } finally {
-            stopTyping();
-          }
+          const text = await runCommand(name, ctx.args ?? "", ctx.channelId ?? ctx.from ?? ctx.senderId, api.logger);
+          // The cards were the answer. Without suppressReply the gateway fills
+          // an empty reply with "No response generated. Please try again."
+          return text ? { text } : { suppressReply: true };
         },
       });
       registered.push(name);
@@ -762,7 +685,6 @@ export default definePluginEntry({
     // gateway discards every registration made above (0.7).
     registerPendingFlowClaim(api);
     registerSendRoute(api);
-    registerDocumentUpload(api);
     registerUploadTxCommand(api);
 
     void claimCommandMenu(api.logger);

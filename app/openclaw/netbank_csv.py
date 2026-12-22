@@ -74,8 +74,9 @@ def parse(csv_text: str) -> list[dict]:
 
 
 def import_rows(rows: list[dict]) -> tuple[int, int, int]:
-    """Inserts parsed rows, skipping ones already stored by date+amount+merchant.
-    Overlapping re-uploads are the normal case (spec), so silent skip is correct.
+    """Inserts parsed rows, skipping ones already held — by count per date+amount
+    (ADR-0033), not by merchant. Overlapping re-uploads are the normal case (spec),
+    so silent skip is correct.
 
     Returns `(read, inserted, skipped)` — the reply has to state all three
     (csv-upload-via-telegram task 3.2), not just how many were new.
@@ -133,6 +134,37 @@ def _claims_count() -> int:
         return conn.execute("SELECT COUNT(*) FROM vet_claims").fetchone()[0]
 
 
+def _max_claim_id() -> int:
+    with db.get_connection() as conn:
+        return conn.execute("SELECT COALESCE(MAX(id), 0) FROM vet_claims").fetchone()[0]
+
+
+def _new_claims_text(after_id: int) -> str:
+    """One block per vet claim this upload created: vet, date, amount, then
+    invoice / request / condition (Justin, 2026-12-21: "a list of new
+    transactions, if an invoice exists, which vet and amount it was for")."""
+    from . import claim_card, commands
+
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT vc.id, bt.date, bt.amount, bt.merchant FROM vet_claims vc "
+            "JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+            "WHERE vc.id > ? ORDER BY bt.date, vc.id",
+            (after_id,),
+        ).fetchall()
+    if not rows:
+        return "No new vet transactions."
+    blocks = [f"{len(rows)} new vet transaction(s):"]
+    for r in rows:
+        blocks.append(
+            f"#{r['id']} {r['date']} · {claim_card._vet_name(r['merchant'])} · ${abs(r['amount']):,.2f}"
+        )
+        blocks += [f"   {line}" for line in commands._invoice_lines(r["id"])]
+    if any("No invoice" in b for b in blocks):
+        blocks.append("Tap Request on the message above to email the vet for a missing invoice.")
+    return "\n".join(blocks)
+
+
 def ingest_upload(csv_text: str) -> str:
     """The one entrypoint both upload channels call (task 3.3): parse, import,
     scan for claims under the tick's own lock, and build a reply that states
@@ -157,6 +189,7 @@ def ingest_upload(csv_text: str) -> str:
     summary = f"Imported {inserted} new transaction(s) ({read} read, {skipped} already held)."
 
     claims_before = _claims_count()
+    last_claim_id = _max_claim_id()
     ran, error = True, None
     try:
         ran, _ = internal_api.run_exclusive("tick", pipeline.run_once)
@@ -176,4 +209,7 @@ def ingest_upload(csv_text: str) -> str:
         return f"{summary} Import succeeded but the claim scan failed: {error} {_watermark_line()}"
 
     claims_found = max(0, _claims_count() - claims_before)
-    return f"{summary} {claims_found} claim(s) found. {_watermark_line()}"
+    return (
+        f"{summary} {claims_found} claim(s) found. {_watermark_line()}\n\n"
+        f"{_new_claims_text(last_claim_id)}"
+    )

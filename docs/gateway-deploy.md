@@ -168,6 +168,21 @@ silently moved the gateway from 2026.7.1 to **2026.12.15**. What broke, and the 
   call. See ADR-0029's amendment.
 - **14 plugins load** (was 3). The boundary-plugins check still passes and
   `tools.allow` is `["claims__*"]`, but re-review the list after each upgrade.
+- **Media allowlist narrowed to `media/outbound`.** The plugin send path now only
+  accepts files under `<stateDir>/media/outbound` (`MANAGED_MEDIA_SUBDIRS`), so every
+  card under the old `media/outbox` mount failed with "Local media path is not under
+  an allowed directory" and `/history`/`/actions` images stopped arriving (from
+  2026-12-19). Fixed 2026-12-21: the outbox volume is mounted at
+  `media/outbound/claims:ro` and `MEDIA_OUTBOX_GATEWAY_DIR` follows it; the deploy
+  scripts chown `media/outbound` so the gateway can still write its own files there.
+- **`/vetemail` restored.** It was a PTB-only command, lost at the cutover. Now a typed
+  plugin command (`TYPED_COMMANDS` in `index.js`): `/vetemail <claim id> <email>`
+  saves the address under the claim's exact bank spelling and clears the
+  "no vet email on file" flag, so the next tick sends the invoice request.
+- **Port 8000 on the Mac host may be taken.** `localhost` resolves to `::1` first, so
+  a stray `python -m http.server 8000` answered the health check with a 404.
+  `deploy.sh` and the preflight probe `127.0.0.1`, which is the only address compose
+  publishes the app on.
 - **Cron jobs live in the gateway state volume.** A fresh volume (new machine)
   has none; `deploy.*` re-declares them via `gateway_cron.sh`.
 

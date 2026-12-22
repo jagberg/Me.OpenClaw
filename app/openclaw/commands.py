@@ -36,14 +36,17 @@ not stick.
 
 import html
 import logging
+from collections import Counter
 
-from . import claim_card, claim_forms, claim_status, config, db, invoice_matching
+from . import claim_card, claim_forms, claim_status, config, db, invoice_matching, proposals
 from .button_commands import BUTTON_COMMANDS
 
 logger = logging.getLogger(__name__)
 
 # Words `/mark <id> <word>` treats as an instruction rather than a condition.
 RESERVED_MARK_WORDS = {"sent", "reviewed"}
+# `/pet <id> unsure` is the "Not sure, leave it" button, not a pet's name.
+PET_UNSURE = "unsure"
 
 # At most this many action cards per /actions run. Unchanged from the PTB path;
 # what is never allowed to change is that the remainder is *announced*.
@@ -136,7 +139,20 @@ def handle_vetemail(username: str | None, merchant: str, email: str) -> dict:
             "ON CONFLICT(merchant) DO UPDATE SET email = excluded.email",
             (merchant, email),
         )
-    return {"ok": True, "message": f"Vet contact saved: {merchant} → {email}"}
+        # Claims that gave up for want of this address retry on the next tick:
+        # _maybe_send_invoice_request only re-runs for an unsent claim, and the
+        # flag is the only thing saying why it stopped.
+        retried = conn.execute(
+            "UPDATE vet_claims SET flag = NULL WHERE flag LIKE 'no vet email%' AND transaction_id IN "
+            "(SELECT id FROM bank_transactions WHERE merchant = ?)",
+            (merchant,),
+        ).rowcount
+    note = (
+        f" The next run asks you to confirm the invoice request for {retried} claim(s)."
+        if retried
+        else ""
+    )
+    return {"ok": True, "message": f"Vet contact saved: {merchant} → {email}.{note}"}
 
 
 def handle_notvet(username: str | None, pattern: str) -> dict:
@@ -240,6 +256,7 @@ _ACTION_EMOJI = {
     "confirm_resolved": "✅",
     "mark_sent": "📤",
     "invoice_request_sent": "📧",
+    "request_invoice": "📭",
     "assign_pet": "🐾",
     "set_condition": "⚠️",
     "dismiss_mismatch": "🔍",
@@ -262,6 +279,210 @@ def _expected_text(expected: dict | None) -> str:
         note = (expected or {}).get("note")
         return f"Not recorded ({note})" if note else "Not recorded"
     return f"${expected['value']:,.2f}"
+
+
+def _invoice_lines(claim_id: int) -> list[str]:
+    """Invoice, invoice-request email and condition, one line each, for a claim
+    card (Justin, 2026-12-21: "show if the invoice is available ... and if it's
+    sent the emails and what the condition was for").
+
+    "What was done" is the invoice's three largest line items, not an LLM
+    summary: the items are already extracted, and the biggest charges are the
+    treatment."""
+    import json
+
+    with db.get_connection() as conn:
+        c = conn.execute(
+            "SELECT vc.invoice_data, vc.invoice_request_sent_at, vc.flag, vc.draft_id, "
+            "vc.condition_text, bt.merchant FROM vet_claims vc "
+            "JOIN bank_transactions bt ON bt.id = vc.transaction_id WHERE vc.id = ?",
+            (claim_id,),
+        ).fetchone()
+    if c is None:
+        return []
+    data = json.loads(c["invoice_data"]) if c["invoice_data"] else None
+    lines = []
+    if data:
+        items = sorted(
+            (i for i in data.get("items") or [] if (i.get("amount") or 0) > 0),
+            key=lambda i: -i["amount"],
+        )
+        done = ", ".join(i["description"] for i in items[:3]) or data.get("services") or ""
+        more = f" (+{len(items) - 3} more)" if len(items) > 3 else ""
+        lines.append(f"📄 Invoice received{': ' + _clip(done + more, 160) if done else ''}")
+    else:
+        lines.append("❌ No invoice yet")
+        if c["invoice_request_sent_at"]:
+            to = invoice_matching._lookup_vet_email(c["merchant"])
+            lines.append(
+                f"✉️ Invoice request emailed{' to ' + to if to else ''} on {c['invoice_request_sent_at'][:10]}"
+            )
+        elif c["flag"] and c["flag"].startswith("no vet email"):
+            lines.append(
+                f"✉️ Not emailed: no vet email on file. Send /vetemail {claim_id} <address>"
+            )
+        elif c["draft_id"]:
+            lines.append("✉️ Invoice request drafted in Gmail, not sent yet")
+        elif (c["flag"] or "").startswith("invoice_request_needs_ok"):
+            lines.append("✉️ Email required: the vet has not been asked yet")
+        else:
+            lines.append("✉️ Invoice request not sent yet")
+    lines.append(f"🩺 For: {c['condition_text'] or 'condition not set'}")
+    return lines
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def condition_card(claim_id: int) -> dict | None:
+    """Asked straight after a pet is assigned (Justin, 2026-12-21: "after
+    assigning the pet it should ask what condition and offer to add a new one
+    if none match"). Past conditions for that pet, plus New condition. None
+    when the claim already has one, or the pet's insurer has no claim process
+    yet (nothing could be done with the answer)."""
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT vc.pet_id, vc.condition_text, p.claim_process_defined FROM vet_claims vc "
+            "JOIN pets p ON p.id = vc.pet_id WHERE vc.id = ?",
+            (claim_id,),
+        ).fetchone()
+    if row is None or row["condition_text"] or not row["claim_process_defined"]:
+        return None
+    lines = [f"What condition is claim #{claim_id} for?"]
+    lines += [line for line in _invoice_lines(claim_id) if not line.startswith("🩺")]
+    buttons = _action_buttons(
+        {"kind": "set_condition", "claim_id": claim_id, "pet_id": row["pet_id"]}
+    )
+    return {"text": "\n".join(lines), "buttons": buttons}
+
+
+def same_vet_pet_cards(claims: list[tuple[int, str]]) -> list[dict]:
+    """One card per vet with two or more claims waiting for a pet, so five
+    visits for the same dog are one tap, not five. `claims` is (id, merchant).
+    The per-claim cards still go out, for the visit that was the other pet."""
+    by_vet: dict[str, list[int]] = {}
+    for claim_id, merchant in claims:
+        by_vet.setdefault(merchant, []).append(claim_id)
+    cards = []
+    for merchant, ids in by_vet.items():
+        vet = claim_card._vet_name(merchant)
+        joined = ",".join(map(str, ids))
+        buttons = [
+            _command_button(f"🐾 {name} for all {len(ids)}", f"/pet {joined} {name}")
+            for name in db.list_pet_names()
+        ]
+        buttons.append(_command_button("🤷 Not sure, leave them", f"/pet {joined} {PET_UNSURE}"))
+        buttons = [b for b in buttons if len(b["command"].encode()) <= 58]
+        if len(ids) > 1 and buttons:
+            listed = ", ".join(f"#{i}" for i in ids)
+            cards.append(
+                {
+                    "text": f"🐾 {len(ids)} {vet} claims need a pet: {listed}\n"
+                    "All the same pet? One tap. Otherwise use the separate cards.",
+                    "buttons": buttons,
+                }
+            )
+    return cards
+
+
+def _leave_pets(claim_ids: list[int]) -> str:
+    """ "🤷 Not sure, leave it": record that Justin was asked and does not know.
+    The claim stays unassigned, in /actions, and out of every draft."""
+    left, other = [], []
+    for claim_id in claim_ids:
+        with db.get_connection() as conn:
+            changed = conn.execute(
+                "UPDATE vet_claims SET flag = ?, telegram_notified_status = status, "
+                "telegram_notified_flag = ? WHERE id = ? AND status = 'matched' "
+                "AND pet_id IS NULL AND flag LIKE 'pet not %'",
+                (claim_forms.PET_LEFT_FLAG, claim_forms.PET_LEFT_FLAG, claim_id),
+            ).rowcount
+        (left if changed else other).append(f"#{claim_id}")
+    lines = []
+    if left:
+        lines.append(
+            f"🤷 Left without a pet: {', '.join(left)}. Nothing goes to Petcover for it until you "
+            "pick one. It stays in /actions."
+        )
+    if other:
+        lines.append(f"{', '.join(other)}: not waiting for a pet, nothing changed.")
+    return "\n".join(lines)
+
+
+def _assign_pets(username: str | None, claim_ids: list[int], pet_name: str) -> dict:
+    """Assign, then ask for each claim's condition straight away. Marks the
+    condition question as already notified, so the next tick does not ask it a
+    second time."""
+    lines, cards = [], []
+    for claim_id in claim_ids:
+        result = handle_pet(username, claim_id, pet_name)
+        lines.append(result["message"])
+        if not result.get("ok"):
+            continue
+        proposals.supersede("assign_pet", claim_id)
+        with db.get_connection() as conn:
+            ready = conn.execute(
+                "SELECT condition_text FROM vet_claims WHERE id = ?", (claim_id,)
+            ).fetchone()["condition_text"]
+        if ready:
+            continue  # the tick drafts it, batched with its siblings
+        claim_forms.process_claim(claim_id)  # refreshes the flag; cannot draft without a condition
+        card = condition_card(claim_id)
+        if card:
+            cards.append(card)
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, flag FROM vet_claims WHERE id = ?", (claim_id,)
+            ).fetchone()
+            if row["status"] == "matched":
+                conn.execute(
+                    "UPDATE vet_claims SET telegram_notified_status = status, "
+                    "telegram_notified_flag = flag WHERE id = ?",
+                    (claim_id,),
+                )
+                if not card and row["flag"]:
+                    lines.append(f"⚠️ Blocked: {row['flag']}")
+    # Cards arrive before a command's own reply text, so the confirmation rides
+    # on the cards: "assigned" must not land after the question that follows it.
+    if not cards:
+        return {"text": "\n".join(lines), "cards": []}
+    if len(claim_ids) == 1:
+        cards[0]["text"] = "\n".join([*lines, "", cards[0]["text"]])
+    else:
+        cards.insert(0, {"text": "\n".join(lines), "buttons": []})
+    return {"text": "", "cards": cards}
+
+
+def request_buttons(claim_ids: list[int]) -> list[dict]:
+    """One Request button per claim, plus Request all when there are several.
+    Ids only, comma-joined, so the 58-byte budget holds for ~10 claims; past
+    that, Request all is dropped rather than overflowing (an overflowed button
+    vanishes silently)."""
+    buttons = [_command_button(f"✉️ Request #{i}", f"/request {i}") for i in claim_ids]
+    if len(claim_ids) > 1:
+        every = f"/request {','.join(map(str, claim_ids))}"
+        if len(every.encode()) <= 58:
+            buttons.append(_command_button(f"✉️ Request all {len(claim_ids)}", every))
+    return buttons
+
+
+def every_vet_request_cards(claims: list[tuple[int, str]]) -> list[dict]:
+    """The bulk request across vets: one tap, one email to each vet. `claims` is
+    (id, merchant). Empty when there is nothing to combine, or the ids overflow
+    a button; each vet's own prompt still stands."""
+    buttons = request_buttons([claim_id for claim_id, _ in claims])
+    if len(claims) < 2 or "all" not in buttons[-1]["label"]:
+        return []
+    counts = Counter(claim_card._vet_name(merchant) for _, merchant in claims)
+    listed = ", ".join(f"{vet} ({n})" for vet, n in counts.items())
+    return [
+        {
+            "text": f"📭 {len(claims)} invoices to request: {listed}.\n"
+            "One tap sends one email to each vet.",
+            "buttons": buttons[-1:],
+        }
+    ]
 
 
 def _action_card_text(action: dict) -> str:
@@ -318,6 +539,7 @@ def _action_card_text(action: dict) -> str:
         claim_amount = _money_or_not_recorded(action["claimable"], action["claimable_recorded"])
         lines.append(f"Claim amount: {claim_amount}")
         lines.append(f"Expected payment: {_expected_text(action['expected'])}")
+        lines += [_esc(line) for line in _invoice_lines(action["claim_id"])]
     lines.append(f"{_esc(action['waiting'])} · {_esc(action['blocks'])}")
     if action["kind"] == "assign_pet":
         # The buttons can only say ONE pet. An invoice covering two needs a share
@@ -327,14 +549,19 @@ def _action_card_text(action: dict) -> str:
 
 
 def prior_conditions(pet_id: int) -> list[str]:
-    """Conditions Justin has claimed for this pet before — offered as tap
-    options so a repeat condition (arthritis, ear infection…) is one tap, not
-    retyping. This is the reusable condition history the original spec deferred."""
+    """Conditions Justin has claimed for this pet in the last 12 months — offered
+    as tap options so a repeat condition (arthritis, ear infection…) is one tap,
+    not retyping. This is the reusable condition history the original spec deferred.
+
+    Twelve months back from today, not the policy year (Justin, 2026-12-22:
+    "that I've claimed for during the year"): just after an anniversary the
+    policy year holds no claims, so the list would be empty when it is needed."""
     with db.get_connection() as conn:
         rows = conn.execute(
-            "SELECT DISTINCT condition_text FROM vet_claims "
-            "WHERE pet_id = ? AND condition_text IS NOT NULL AND condition_text != '' "
-            "ORDER BY condition_text",
+            "SELECT DISTINCT vc.condition_text FROM vet_claims vc "
+            "JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+            "WHERE vc.pet_id = ? AND vc.condition_text IS NOT NULL AND vc.condition_text != '' "
+            "AND bt.date >= date('now', '-12 months') ORDER BY vc.condition_text",
             (pet_id,),
         ).fetchall()
     return [r["condition_text"] for r in rows]
@@ -392,15 +619,25 @@ def _action_buttons(action: dict) -> list[dict]:
     if kind == "mark_sent":
         return [_command_button("✅ Mark sent", f"/mark {claim_id} sent")]
     if kind == "assign_pet":
-        return [
+        buttons = [
             _command_button(f"🐾 {name}", f"/pet {claim_id} {name}") for name in db.list_pet_names()
         ]
+        # Only once the invoice is in: before that there is nothing to leave.
+        if action.get("status", "matched") == "matched" and action.get("flag") != (
+            claim_forms.PET_LEFT_FLAG
+        ):
+            buttons.append(
+                _command_button("🤷 Not sure, leave it", f"/pet {claim_id} {PET_UNSURE}")
+            )
+        return buttons
     if kind == "confirm_resolved":
         return [_command_button("✅ Resolved", f"/resolve {claim_id}")]
     if kind == "unmatch":
         return [_command_button("❌ Wrong invoice", f"/unmatch {claim_id}")]
     if kind == "invoice_request_sent":
         return [_command_button("📧 I've sent it", f"/invreq {claim_id}")]
+    if kind == "request_invoice":
+        return request_buttons([claim_id])
     if kind == "dismiss_mismatch":
         # settlement-clarification-email: a Check B / unrecorded-subtotal flag
         # is eligible for the Acceptable/More Info pair; a Check A (arithmetic)
@@ -412,16 +649,14 @@ def _action_buttons(action: dict) -> list[dict]:
     if kind == "awaiting_petcover_clarification":
         return _clarification_buttons(claim_id)
     if kind == "set_condition":
-        # Prior conditions only. "Other" needs free-text capture, which depends
-        # on a plugin conditionally claiming an inbound text message — task 0.10,
-        # unverified. Until it is, the card says to reply, which is what the
-        # pre-gateway flow did anyway once "Other" was tapped.
+        # Past conditions, then a way to give one he has never used. `/mark N`
+        # with no text arms pending_flows: his next message is the condition.
         return [
             _command_button(text[:24], f"/mark {claim_id} {text}")
             for text in prior_conditions(action.get("pet_id"))
             if text.strip().lower() not in RESERVED_MARK_WORDS
             and len(f"/mark {claim_id} {text}".encode("utf-8")) <= 58
-        ][:4]
+        ][:8] + [_command_button("✏️ New condition", f"/mark {claim_id}")]
     return []
 
 
@@ -487,7 +722,19 @@ def actions_cards() -> list[dict]:
         png = claim_card.render_actions_summary(actions, shown=len(shown))
     # Telegram caps a caption at 1024; the notes are three short lines, so this
     # truncates nothing today and refuses to lie if that ever changes.
-    return [{"png": png, "caption": chr(10).join(notes)[:1024], "buttons": []}] + tap_cards
+    needs_pet = [
+        (a["claim_id"], a["merchant"])
+        for a in shown
+        if a["kind"] == "assign_pet" and a["flag"] and a["flag"].startswith("pet not identified")
+    ]
+    return (
+        [{"png": png, "caption": chr(10).join(notes)[:1024], "buttons": []}]
+        + same_vet_pet_cards(needs_pet)
+        + every_vet_request_cards(
+            [(a["claim_id"], a["merchant"]) for a in shown if a["kind"] == "request_invoice"]
+        )
+        + tap_cards
+    )
 
 
 # --- dispatch ----------------------------------------------------------------
@@ -502,6 +749,10 @@ def username_chat(username: str | None):
     from the PTB path for the same conversation.
     """
     return db.registered_chat_id()
+
+
+def claim_id_only(text: str) -> bool:
+    return text.strip().isdigit()
 
 
 def _claim_id_and_rest(args: str) -> tuple[int | None, str]:
@@ -547,6 +798,35 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
         return {"text": "", "cards": actions_cards()}
 
     claim_id, rest = _claim_id_and_rest(args)
+    if name == "request":
+        from . import pipeline
+
+        ids = [int(t) for t in args.replace(",", " ").split() if t.isdigit()]
+        if not ids:
+            return {"text": "Usage: /request <claim id>[,<claim id>...]", "cards": []}
+        return {"text": "\n".join(pipeline.request_invoices(ids)), "cards": []}
+    if name == "vetemail":
+        # `/vetemail <claim id> <email>` takes the merchant from the claim, so the
+        # key is the bank's exact spelling -- which is what the lookup matches on,
+        # and what NetBank's two export formats spell differently (ADR-0033).
+        # `/vetemail <merchant text> <email>` still works for a vet with no claim.
+        target, _, email = args.rpartition(" ")
+        if not target or "@" not in email:
+            return {
+                "text": "Usage: /vetemail <claim id> <email>  (or <merchant name> <email>)",
+                "cards": [],
+            }
+        if claim_id is not None and claim_id_only(target):
+            with db.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT bt.merchant FROM vet_claims vc JOIN bank_transactions bt "
+                    "ON bt.id = vc.transaction_id WHERE vc.id = ?",
+                    (claim_id,),
+                ).fetchone()
+            if row is None:
+                return {"text": f"No claim #{claim_id} found.", "cards": []}
+            target = row["merchant"]
+        return {"text": handle_vetemail(username, target, email)["message"], "cards": []}
     if name == "item":
         from . import pending_flows
 
@@ -576,18 +856,36 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
         handler = handle_merge if name == "merge" else handle_reject_merge
         return {"text": handler(username, claim_id)["message"], "cards": []}
 
-    if name in ("mark", "pet", "resolve", "unmatch", "invreq", "dismiss", "moreinfo"):
+    if name == "pet":
+        # `/pet 27,28,29 Aari` is the "for all" button; `/pet 27 Aari` one claim.
+        head, _, pet_name = args.partition(" ")
+        ids = [int(t) for t in head.split(",") if t.isdigit()]
+        if not ids:
+            return {"text": "/pet needs a claim id. Example: /pet 7 Aari", "cards": []}
+        if not pet_name.strip():
+            return {
+                "text": f"/pet needs a pet name. Known pets: {', '.join(db.list_pet_names())}",
+                "cards": [],
+            }
+        if pet_name.strip().lower() == PET_UNSURE:
+            return {"text": _leave_pets(ids), "cards": []}
+        return _assign_pets(username, ids, pet_name.strip())
+
+    if name in ("mark", "resolve", "unmatch", "invreq", "dismiss", "moreinfo"):
         if claim_id is None:
             return {"text": f"/{name} needs a claim id. Example: /{name} 7", "cards": []}
         if name == "mark":
-            return {"text": handle_mark(username, claim_id, rest)["message"], "cards": []}
-        if name == "pet":
             if not rest:
-                return {
-                    "text": f"/pet needs a pet name. Known pets: {', '.join(db.list_pet_names())}",
-                    "cards": [],
-                }
-            return {"text": handle_pet(username, claim_id, rest)["message"], "cards": []}
+                # "✏️ New condition": the next typed message is the condition,
+                # stored verbatim by pending_flows -- no model in between.
+                from . import pending_flows
+
+                pending_flows.start_condition(username_chat(username), claim_id)
+                return {"text": f"Type the condition for claim #{claim_id}:", "cards": []}
+            result = handle_mark(username, claim_id, rest)
+            if result.get("ok") and rest.lower() not in RESERVED_MARK_WORDS:
+                proposals.supersede("set_condition", claim_id)
+            return {"text": result["message"], "cards": []}
         if name == "resolve":
             return {"text": handle_resolved(username, claim_id)["message"], "cards": []}
         if name == "unmatch":

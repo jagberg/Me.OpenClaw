@@ -108,7 +108,7 @@ if ($buildExit -ne 0) { throw "docker compose failed with exit code $buildExit" 
 # root-owned parent -- confirmed live, csv-upload-via-telegram task 1.6.
 # Idempotent: a no-op once the directory is already node-owned, and safe
 # to run every deploy rather than only on a fresh volume.
-docker compose exec -T -u root gateway chown node:node /home/node/.openclaw/media 2>&1 | Out-Null
+docker compose exec -T -u root gateway chown node:node /home/node/.openclaw/media /home/node/.openclaw/media/outbound 2>&1 | Out-Null
 
 # --- health, per runtime, and a partial start is a failure --------------------
 #
