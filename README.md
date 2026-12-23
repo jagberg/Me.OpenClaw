@@ -94,7 +94,7 @@ The lifecycle above is a **declared state machine**, not a column anyone may wri
 
 For each unmatched vet charge, `invoice_matching`:
 
-1. **Searches Gmail** with layered queries: merchant-name search in a narrow window (charge date ±3 days) plus an unconditional open-ended one (invoices arrive months late — confirmed live), and the same pair for mail forwarded by the spouse's address. Own outgoing mail is excluded twice (`-from:me` in the query, SENT-label check on results) — the system's own invoice-request emails once false-matched 12 claims.
+1. **Searches Gmail** with layered queries: merchant-name search in a narrow window (charge date ±3 days) plus an unconditional open-ended one (invoices arrive months late — confirmed live), and the same pair for mail forwarded by the spouse's address. Mail from the vet's own address is searched too, because the bank's name for a vet is often not the one the vet uses. Own outgoing mail is excluded twice (`-from:me` in the query, SENT-label check on results) — the system's own invoice-request emails once false-matched 12 claims.
 2. **Extracts invoices once per email** with the LLM (multi-invoice JSON: date, total, line items, patient). The parsed result is cached forever in `email_extractions`; a failed parse is not cached so it retries. If the PDF is an image-only scan (no text layer), the **vision-OCR fallback** reads it page-by-page with Gemini — hard-capped at 3 attempts per email, attempts refunded on provider outages, success cached like any extraction (ADR-0010).
 3. **Gates every candidate invoice** (ADR-0007):
    - **Ceiling**: invoice total ≤ bank charge (+1c). Card surcharges make charges run *over* the invoice; an invoice larger than the charge can't be the one this charge paid.

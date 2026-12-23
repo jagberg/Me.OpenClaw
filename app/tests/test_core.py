@@ -11662,6 +11662,60 @@ def test_a_petcover_email_goes_only_exactly_as_the_card_showed_it():
         assert len(box.sent) == 1 and _matched_row(cid)["status"] == "sent"
 
 
+def test_a_vet_reply_is_found_by_its_address_not_the_banks_name():
+    """2026-12-23, claim #26: the vet answered in four minutes, but the search
+    was for the bank's spelling of the clinic, which the reply never uses. Two
+    invoices, one per dog, made up the charge less a card surcharge."""
+    from types import SimpleNamespace
+
+    _fresh_db()
+    day = _flow_days(60)[0]
+    with db.get_connection() as conn:
+        cid = _insert_pending_claim(conn, "BANK SPELLING OF VET", -307.18, day)
+        conn.execute(
+            "INSERT OR REPLACE INTO vet_contacts VALUES ('BANK SPELLING OF VET', 'desk@vet.example')"
+        )
+    invoices = [
+        {
+            "date": day,
+            "amount": amount,
+            "patient": pet,
+            "services": "x",
+            "items": [{"description": "x", "amount": amount}],
+        }
+        for pet, amount in (("Echo", 249.0), ("Aari", 55.74))
+    ]
+
+    def found(userId, q, maxResults):
+        hit = q.startswith("from:desk@vet.example ")
+        return SimpleNamespace(execute=lambda: {"messages": [{"id": "reply"}] if hit else []})
+
+    messages = SimpleNamespace(
+        list=found,
+        get=lambda userId, id, format: SimpleNamespace(
+            execute=lambda: {"id": id, "labelIds": [], "payload": {}}
+        ),
+    )
+    service = SimpleNamespace(users=lambda: SimpleNamespace(messages=lambda: messages))
+    gmail = invoice_matching.gmail_client
+    originals = gmail.build_service, gmail.full_message_text, invoice_matching._invoices_for_email
+    gmail.build_service = lambda: service
+    gmail.full_message_text = lambda service, message: "The Shire Vet"
+    invoice_matching._invoices_for_email = lambda mid, text: invoices
+    try:
+        assert invoice_matching.match_claim(_matched_row(cid))
+    finally:
+        gmail.build_service, gmail.full_message_text, invoice_matching._invoices_for_email = (
+            originals
+        )
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT p.name, json_extract(vc.invoice_data, '$.amount') AS amount FROM vet_claims vc "
+            "JOIN pets p ON p.id = vc.pet_id WHERE vc.status = 'matched' ORDER BY p.name"
+        ).fetchall()
+    assert [tuple(r) for r in rows] == [("Aari", 55.74), ("Echo", 249.0)], [tuple(r) for r in rows]
+
+
 def test_chasing_a_vet_goes_by_what_gmail_really_sent():
     """2026-12-23, claim #26: "I've sent it" was tapped while the request was
     still a Gmail draft, so it read as requested for four months. What was asked

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parseaddr
 
 from . import claim_status, config, db, gmail_client, llm
 
@@ -361,7 +362,9 @@ def _search_terms(merchant: str) -> str:
     return " ".join(words)
 
 
-def _build_queries(merchant: str, txn_date: date) -> list[tuple[str, bool]]:
+def _build_queries(
+    merchant: str, txn_date: date, vet_email: str | None = None
+) -> list[tuple[str, bool]]:
     """Each query pairs with whether a candidate it returns still needs
     content-level vet confirmation (see _forward_confirms_vet) before being
     trusted — the spouse fallback has no merchant term in the query itself,
@@ -383,6 +386,12 @@ def _build_queries(merchant: str, txn_date: date) -> list[tuple[str, bool]]:
     # amount+date fits (confirmed live: 12 claims matched his own requests the
     # moment the wide window surfaced them). Own mail is never an invoice.
     queries = [(f"{terms} {narrow} -from:me", False), (f"{terms} {wide} -from:me", False)]
+    address = parseaddr(vet_email or "")[1]
+    if address:
+        # The bank's name for a vet is often not the vet's own. On 2026-12-23
+        # The Shire Vet answered a request in four minutes and the reply was
+        # never found by searching for "THE SHIRE VETERINARY CARINGBAH".
+        queries.append((f"from:{address} {wide}", False))
     if config.SPOUSE_EMAIL:
         # Invoices sometimes get forwarded from a spouse's address instead of
         # arriving from the vet directly — no merchant terms in the QUERY
@@ -786,11 +795,10 @@ def match_claim(claim) -> bool:
     True and advances the claim to 'matched' on success. Raises
     llm.LLMUnavailableError when extraction is down (caller isolates it)."""
     txn_date = date.fromisoformat(claim["txn_date"])
-    queries = _build_queries(claim["txn_merchant"], txn_date)
+    known_vet_email = _lookup_vet_email(claim["txn_merchant"])
+    queries = _build_queries(claim["txn_merchant"], txn_date, known_vet_email)
 
     rejected = set(json.loads(claim["rejected_email_ids"]) if claim["rejected_email_ids"] else [])
-    known_vet_email = None
-    vet_email_looked_up = False
     seen: set[str] = set()
     unreadable_subject = None
     oversized = None
@@ -814,9 +822,6 @@ def match_claim(claim) -> bool:
             text = gmail_client.full_message_text(service, message)
 
             if needs_vet_confirmation:
-                if not vet_email_looked_up:
-                    known_vet_email = _lookup_vet_email(claim["txn_merchant"])
-                    vet_email_looked_up = True
                 if not _forward_confirms_vet(text, claim["txn_merchant"], known_vet_email):
                     continue
 

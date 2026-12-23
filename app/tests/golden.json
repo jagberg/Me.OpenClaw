@@ -166,5 +166,9 @@
   "test_chasing_a_vet_goes_by_what_gmail_really_sent": {
     "rule": "What a vet was asked comes from sent mail; a chase goes only on a tap; each vet reply is shown once (ADR-0035)",
     "sha256": "188983085dd0ab0a"
+  },
+  "test_a_vet_reply_is_found_by_its_address_not_the_banks_name": {
+    "rule": "A vet's reply is searched for by their email address too, not only the bank's name for them",
+    "sha256": "9acc1f217257a3d7"
   }
 }
