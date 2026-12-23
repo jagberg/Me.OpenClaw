@@ -2,10 +2,12 @@ import base64
 import json
 import logging
 import re
+import threading
 from datetime import datetime, timezone
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import parseaddr
 from io import BytesIO
 from pathlib import Path
 
@@ -129,7 +131,8 @@ def _build_mime_message(to: str, subject: str, body: str, attachment_paths: list
 
 def create_claim_draft(to: str, subject: str, body: str, attachment_paths: list[str]) -> str:
     """Creates a Gmail draft with the filled claim form + source invoice(s)
-    attached — draft only, never sends. Petcover's own instructions require
+    attached. Sending it is `send_claim_email`'s job, after Justin's tap.
+    Petcover's own instructions require
     the itemised invoice(s) attached, not just the completed form. Returns the
     draft's message id (used for the dashboard link)."""
     service = gmail_client.build_service()
@@ -138,29 +141,194 @@ def create_claim_draft(to: str, subject: str, body: str, attachment_paths: list[
     return draft["message"]["id"]
 
 
-def discard_claim_draft(message_id: str) -> None:
-    """Delete a draft this app created, by the MESSAGE id we store in
-    `draft_id`. Needed when a split makes an existing draft wrong: a draft
-    stating the pre-split amount must not be sendable, and `create_claim_draft`
-    always creates a new one rather than updating in place.
-
-    `drafts().delete` needs the DRAFT id, so the message id is mapped through
-    `drafts().list` first. Allowed by the gmail.compose scope; deleting our own
-    unsent draft is not the forbidden operation — send() is."""
-    drafts = gmail_client.build_service().users().drafts()
-    # Every page: this mailbox holds more drafts than one page of 500, and a
-    # missed one is a wrong claim left ready to send.
+def _find_draft_id(drafts, message_id: str) -> str | None:
+    """The DRAFT id for the MESSAGE id we store in `draft_id`: Gmail's delete
+    and send both need the former. Every page is read, because this mailbox
+    holds more drafts than one page of 500."""
     page = {}
     while True:
         listed = drafts.list(userId="me", maxResults=500, **page).execute()
         for draft in listed.get("drafts", []):
             if (draft.get("message") or {}).get("id") == message_id:
-                drafts.delete(userId="me", id=draft["id"]).execute()
-                return
+                return draft["id"]
         if not listed.get("nextPageToken"):
-            break
+            return None
         page = {"pageToken": listed["nextPageToken"]}
-    raise ClaimFillError(f"no Gmail draft found for message {message_id}")
+
+
+def discard_claim_draft(message_id: str) -> None:
+    """Delete a draft this app created, by the MESSAGE id we store in
+    `draft_id`. Needed when a split makes an existing draft wrong: a draft
+    stating the pre-split amount must not be sendable, and `create_claim_draft`
+    always creates a new one rather than updating in place. Allowed by the
+    gmail.compose scope."""
+    drafts = gmail_client.build_service().users().drafts()
+    draft_id = _find_draft_id(drafts, message_id)
+    if draft_id is None:
+        raise ClaimFillError(f"no Gmail draft found for message {message_id}")
+    drafts.delete(userId="me", id=draft_id).execute()
+
+
+def _read_claim_form(path: str) -> dict:
+    """The filled form's values by logical key: what Petcover will read."""
+    fields = PdfReader(path).get_fields() or {}
+    return {key: fields[name].get("/V") for name, key in FIELD_MAP.items() if name in fields}
+
+
+def claim_email(claim_id: int) -> dict | None:
+    """The drafted Petcover email this claim is in: for the card Justin approves
+    and for the send itself, so the two cannot disagree. None when the claim is
+    not drafted.
+
+    `form` is read back from the PDF that is attached, not rebuilt from the
+    database. `problem` says why the email must not go: the claim changed after
+    the form was filled (a different pet, invoice or condition)."""
+    with db.get_connection() as conn:
+        lead = conn.execute(
+            "SELECT status, draft_id FROM vet_claims WHERE id = ?", (claim_id,)
+        ).fetchone()
+        if lead is None or lead["status"] != "drafted" or not lead["draft_id"]:
+            return None
+        claims = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT vc.*, bt.date AS txn_date, bt.amount AS amount, bt.merchant, "
+                "p.name AS pet_name, p.claim_email FROM vet_claims vc "
+                "JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+                "LEFT JOIN pets p ON p.id = vc.pet_id "
+                "WHERE vc.draft_id = ? AND vc.status = 'drafted' ORDER BY bt.date, vc.id",
+                (lead["draft_id"],),
+            )
+        ]
+    expected = []
+    for c in claims:
+        c["invoice"] = json.loads(c["invoice_data"]) if c["invoice_data"] else {}
+        if len(claims) == 1 and c["item_conditions"]:
+            groups = _group_by_condition(json.loads(c["item_conditions"]))
+            expected += [(cond, round(amount, 2)) for cond, amount in groups.items()]
+        else:
+            expected.append((c["condition_text"], round(_charge(c["invoice"], c), 2)))
+
+    form, problem = [], None
+    try:
+        filled = _read_claim_form(claims[0]["claim_file_path"])
+        form = [
+            {
+                "condition": filled[f"condition_{i}"],
+                "date": filled.get(f"treatment_date_{i}"),
+                "charge": float(filled[f"charge_{i}"]),
+            }
+            for i in range(1, 5)
+            if filled.get(f"condition_{i}")
+        ]
+    except Exception as exc:  # noqa: BLE001 — shown on the card, and blocks the send
+        problem = f"I can't read the filled claim form ({exc})"
+    else:
+        pets = {c["pet_name"] for c in claims}
+        stated = sorted((row["condition"], round(row["charge"], 2)) for row in form)
+        if pets != {filled.get("pet_name")}:
+            problem = f"The form is for {filled.get('pet_name')}, but the claim is not"
+        elif stated != sorted((cond or "", charge) for cond, charge in expected):
+            problem = "The claim changed after this form was filled"
+        elif not claims[0]["claim_email"]:
+            problem = "No Petcover address is on file for this pet"
+    return {
+        "message_id": lead["draft_id"],
+        "to": claims[0]["claim_email"],
+        "subject": _draft_subject(claims[0]["pet_name"], [c["id"] for c in claims]),
+        "claims": claims,
+        "form": form,
+        "files": [
+            Path(f).name
+            for f in [claims[0]["claim_file_path"], *(c["invoice_file_path"] for c in claims)]
+            if f
+        ],
+        "problem": problem,
+    }
+
+
+def _draft_difference(message: dict, email: dict) -> str | None:
+    """How the draft in Gmail differs from the email shown on the card, if it does."""
+    payload = message.get("payload") or {}
+    headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+    files = sorted(p["filename"] for p in payload.get("parts", []) if p.get("filename"))
+    if parseaddr(headers.get("to", ""))[1].lower() != email["to"].lower():
+        return f"it is addressed to {headers.get('to') or 'nobody'}, not {email['to']}"
+    if headers.get("cc") or headers.get("bcc"):
+        return "it copies in somebody else"
+    # The ids and not the whole subject: a batch may list them in another order.
+    ids = {int(i) for i in re.findall(r"#(\d+)", headers.get("subject", ""))}
+    if ids != {c["id"] for c in email["claims"]}:
+        return f"its subject is “{headers.get('subject', '')}”"
+    if files != sorted(email["files"]):
+        return f"it has {len(files)} attachments, not the {len(email['files'])} on the card"
+    return None
+
+
+# Telegram redelivers taps; the second must find the claim already sent.
+_send_lock = threading.Lock()
+
+
+def send_claim_email(claim_id: int, message_id: str) -> dict:
+    """Sends (ADR-0034: one of the two permitted send() call sites) the Petcover
+    email Justin just approved. Its only caller is the Send button on that
+    email's card, `/submit <claim id> <message id>`.
+
+    It sends the existing draft, never a rebuilt one, and only when that draft
+    is the one the card showed. Anything else refuses and sends nothing."""
+    from . import claim_status  # local: claim_status imports this module
+
+    def refuse(reason: str, **extra) -> dict:
+        return {"ok": False, "message": f"⚠️ Nothing was sent. {reason}", **extra}
+
+    with _send_lock:
+        email = claim_email(claim_id)
+        if email is None:
+            with db.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT status FROM vet_claims WHERE id = ?", (claim_id,)
+                ).fetchone()
+            if row is None:
+                return refuse(f"There is no claim #{claim_id}.")
+            if row["status"] == "sent":
+                return refuse(f"Claim #{claim_id} is already sent to Petcover.")
+            return refuse(f"Claim #{claim_id} has no email ready (status: {row['status']}).")
+        if email["message_id"] != message_id:
+            return refuse("That card is out of date. This is the current email.", stale=True)
+        if email["problem"]:
+            return refuse(f"{email['problem']}.", stale=True)
+
+        try:
+            drafts = gmail_client.build_service().users().drafts()
+            draft_id = _find_draft_id(drafts, message_id)
+            draft = draft_id and drafts.get(userId="me", id=draft_id, format="full").execute()
+        except Exception as exc:  # noqa: BLE001 — reported to Justin, nothing has gone out
+            logger.exception("claim %s: could not read the draft before sending", claim_id)
+            return refuse(f"Gmail did not answer ({exc}). Tap Send again later.")
+        if not draft:
+            return refuse(
+                "This draft is no longer in Gmail: you may have sent, edited or deleted it there. "
+                "If it is in your Sent folder, tap “I sent it myself”."
+            )
+        difference = _draft_difference(draft["message"], email)
+        if difference:
+            return refuse(f"The draft in Gmail is not what the card shows: {difference}.")
+
+        try:
+            sent = drafts.send(userId="me", body={"id": draft_id}).execute()
+        except Exception as exc:  # noqa: BLE001 — may or may not have gone; never marked sent
+            logger.exception("claim %s: Gmail did not confirm the send", claim_id)
+            return {
+                "ok": False,
+                "message": f"⚠️ Gmail did not confirm the send ({exc}). Check your Sent folder. "
+                "If the email is there, tap “I sent it myself”. If not, tap Send again.",
+            }
+        logger.info("claim %s: Petcover email sent, message %s", claim_id, sent.get("id"))
+        marked = claim_status.mark_sent(claim_id, sent_message_id=sent.get("id"))
+    return {
+        "ok": True,
+        "message": f"📧 Sent to {email['to']}: {email['subject']}\n{marked['message']}",
+    }
 
 
 def _draft_subject(pet_name: str, claim_ids) -> str:
@@ -176,7 +344,7 @@ def _draft_subject(pet_name: str, claim_ids) -> str:
     Checked before changing it: this does NOT affect reply correlation.
     `claim_status.classify` and `extract_reference` run against *Petcover's*
     reply subject, which is their own wording, never against the subject we send.
-    `pipeline.DRAFT_SEARCH_LINK` filters drafts on the `Vet claim` prefix alone,
+    `commands.DRAFT_SEARCH_LINK` filters drafts on the `Vet claim` prefix alone,
     which this preserves.
     """
     ids = ", ".join(f"#{i}" for i in claim_ids)
@@ -495,7 +663,7 @@ def ensure_invoice_file(claim) -> None:
 
 def process_claim_batch(claim_ids: list[int], continuation: bool | None = True) -> None:
     """Bundles up to 4 matched claims for the SAME pet into one filled claim
-    document and one Gmail draft (never sends) — mirrors real submissions,
+    document and one Gmail draft — mirrors real submissions,
     which list up to 4 invoice line items on a single Petcover form."""
     if not claim_ids or len(claim_ids) > 4:
         raise ValueError("claim batch must be 1-4 claims")
@@ -611,7 +779,11 @@ def set_condition_text(claim_id: int, condition_text: str) -> dict:
                     (claim["draft_id"], claim_id),
                 )
             ]
-    if redraft and claim["condition_text"] == condition_text:
+    if (
+        redraft
+        and claim["condition_text"] == condition_text
+        and not (claim_email(claim_id) or {}).get("problem")
+    ):
         return {
             "ok": True,
             "message": f"Claim #{claim_id} is already drafted for: {condition_text}",
@@ -662,7 +834,7 @@ def set_condition_text(claim_id: int, condition_text: str) -> dict:
     # anything was still needed.
     message = f"✅ Claim #{claim_id} condition set: {condition_text}{draft_note}"
     if after["status"] == "drafted":
-        message += "\n📧 Claim drafted in Gmail. Check it, send it, then tap Mark sent."
+        message += "\n📧 The email to Petcover is ready. It goes when you tap Send on its card."
     elif after["status"] == "pending_match":
         message += "\n⏳ Waiting for the invoice."
     elif after["status"] != "matched":

@@ -532,11 +532,11 @@ def test_batch_action_card_is_one_card_naming_every_member():
     # renderings, so the PTB tap and the gateway tap cannot diverge.
     # One tap sends the submission; each member's condition can still be corrected.
     assert [btn.callback_data for btn in buttons] == [
-        f"cmd:/mark {min(a, b)} sent",
         f"cmd:/mark {min(a, b)}",
         f"cmd:/mark {max(a, b)}",
+        f"cmd:/mark {min(a, b)} sent",
     ]
-    telegram_bot.handle_sent(AUTHORIZED_USER, int(buttons[0].callback_data.split(" ")[1]))
+    telegram_bot.handle_sent(AUTHORIZED_USER, int(buttons[-1].callback_data.split(" ")[1]))
     with db.get_connection() as conn:
         statuses = [
             r["status"]
@@ -576,7 +576,7 @@ def test_drafted_batch_notifies_once_with_button():
     # not a bespoke callback token. The PTB path wraps it as `cmd:` until the
     # cutover, so the 58-byte budget and the registered-verb rule are exercised
     # on every send from today rather than first thing on the risky day.
-    command = markup[0]["command"]
+    command = markup[-1]["command"]
     assert command.startswith("/mark ") and command.endswith(" sent"), markup
     assert len(command.encode("utf-8")) <= 58, command
     # tapping the button (its command's claim id) advances the whole batch

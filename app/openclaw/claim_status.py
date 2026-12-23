@@ -1543,11 +1543,13 @@ def _linked_detail(raw: str | None, claim_id: int) -> str:
     return json.dumps(detail)
 
 
-def mark_sent(claim_id: int) -> dict:
+def mark_sent(claim_id: int, sent_message_id: str | None = None) -> dict:
     """Advances drafted->sent, which is what starts Petcover reply polling for
     the claim. A batch submission is several claims sharing one draft — sending
     that one email sends them all, so one action advances the whole group.
-    Shared by the dashboard route and the Telegram /sent command."""
+    Shared by the dashboard route, the Telegram /sent command and
+    `claim_forms.send_claim_email`, which passes the id Gmail gave the sent
+    message: no id on the event means Justin sent it himself."""
     # No timestamp is computed here on purpose: this function stopped writing
     # vet_claims itself when apply_event became the only status writer, and
     # apply_event stamps its own event row. A leftover `now` sat unused here
@@ -1589,11 +1591,10 @@ def mark_sent(claim_id: int) -> dict:
             ]
         else:
             members = [claim_id]
-    count = sum(
-        1
-        for member in members
-        if apply_event(member, "sent", {"draft_id": claim["draft_id"]})["applied"]
-    )
+    detail = {"draft_id": claim["draft_id"]}
+    if sent_message_id:
+        detail["sent_message_id"] = sent_message_id
+    count = sum(1 for member in members if apply_event(member, "sent", detail)["applied"])
     with db.get_connection() as conn:
         group = _sent_group_ids(conn, claim_id, claim["draft_id"])
     # Group id supplements the claim ids, never replaces them — Justin's commands
@@ -2019,7 +2020,7 @@ _ACTION_META = {
             "petcover": YOU_WAITING_ON_PETCOVER,
         },
     ),
-    "mark_sent": ("Send Gmail draft", "Petcover reply tracking hasn't started", NOBODY_WAITING),
+    "mark_sent": ("Send to Petcover", "Petcover reply tracking hasn't started", NOBODY_WAITING),
     "invoice_request_sent": (
         "Invoice request sent?",
         "no invoice means no claim",

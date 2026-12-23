@@ -208,13 +208,17 @@ Messages carrying a PDF have no `text`, so editing text crashes on exactly the r
 - **THEN** the result is appended to the caption, not the text
 
 ### Requirement: No autonomous send
-The system SHALL NOT expose any command that sends a Gmail claim email. Reviewing and sending remains a manual action Justin takes in Gmail.
+The system SHALL send a Petcover claim email only when Justin taps Send on that email's card. No tick, chat turn or agent tool SHALL send one. The card SHALL show the recipient, subject, attachments, what the filled claim form says and each invoice, and its button SHALL name the exact draft shown (ADR-0034).
 
-Verified structurally: `send()` appears nowhere in `app/openclaw/` (2026-07-25). Note the OAuth token *is* capable of sending (`gmail.compose`) — see `email-ingestion` for why this guarantee is code-enforced rather than scope-enforced.
+The OAuth token can send (`gmail.compose`), so this is enforced by code and a golden test. See `email-ingestion`.
 
-#### Scenario: No send command exists
-- **WHEN** any command is sent
-- **THEN** no code path calls Gmail's send endpoint
+#### Scenario: A claim is drafted
+- **WHEN** a claim email is drafted
+- **THEN** Justin gets one card for that email, and nothing is sent
+
+#### Scenario: Asked to send in chat
+- **WHEN** Justin types a request to send the emails
+- **THEN** the agent sends nothing and points him to `/actions`
 
 ### Requirement: An edited message is handled, not dropped
 Telegram delivers an edit as an `edited_message` update, where `update.message` is `None`. The text handler SHALL read the effective message so an edit is processed as the message it is, and the message log SHALL record it with a truthful kind and summary rather than an empty `other` row.

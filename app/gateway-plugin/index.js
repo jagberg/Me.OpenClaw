@@ -82,6 +82,9 @@ const COMMANDS = [
   // Request a missing invoice from the vet (ADR-0030 amendment): the email
   // goes only after this tap.
   { name: "request", description: "Email the vet for a missing invoice" },
+  // Send a drafted Petcover email (ADR-0034). `/submit <claim> <draft>`: the
+  // draft id is the one on the card, so an old card cannot send a newer email.
+  { name: "submit", description: "Send the Petcover email on this card" },
 ];
 
 async function callApp(route, body, correlationId) {

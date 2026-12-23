@@ -31,4 +31,5 @@ BUTTON_COMMANDS = (
     "reject",
     "item",
     "request",
+    "submit",
 )

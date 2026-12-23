@@ -13,9 +13,10 @@ rather than a design note.
 absolute: `invoice_matching.send_invoice_request` is one named, narrow exception
 (vet invoice-request emails only, Justin's explicit override), guarded by an
 automated test (`app/tests/test_core.py`,
-`test_nothing_but_the_one_named_exception_can_send_mail_and_no_tool_offers_to`)
-that asserts every *other* file in the package still has zero Gmail send call
-sites. The requirements below — credential isolation, no agent tool reach, query
+`test_only_the_two_named_exceptions_can_send_mail_and_no_tool_offers_to`)
+that allows exactly the named call sites and no others. **Amendment (2026-12-23,
+ADR-0034):** `claim_forms.send_claim_email` is the second, for Petcover claim
+emails, reached only by the Send button on the email's Telegram card. The requirements below — credential isolation, no agent tool reach, query
 construction in Python — are unaffected; only this rationale paragraph's
 absoluteness needed correcting.
 

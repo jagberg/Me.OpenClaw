@@ -8363,11 +8363,12 @@ def test_a_gateway_delivered_event_and_its_replies_carry_the_same_correlation_id
     assert nudge["correlation_id"] is None, "an unprompted send invented a correlation"
 
 
-def test_nothing_but_the_one_named_exception_can_send_mail_and_no_tool_offers_to():
+def test_only_the_two_named_exceptions_can_send_mail_and_no_tool_offers_to():
     """Task 10.3, guarding the first hard rule: Gmail DRAFTS only, never send —
-    narrowed by ADR-0030 to one named exception, `invoice_matching.py`'s
-    `send_invoice_request` (vet invoice-request emails only). Every other file
-    must still have zero send call sites.
+    except two named call sites, each reached only by Justin's tap:
+    `invoice_matching.send_invoice_request` (ADR-0030, the vet) and
+    `claim_forms.send_claim_email` (ADR-0034, Petcover). One call each; a third
+    anywhere, in those files or another, fails here.
 
     Two halves, because there are two ways to break it. The code half greps for
     Gmail's send call rather than for the word "send" — `bot.send_message` is a
@@ -8377,29 +8378,30 @@ def test_nothing_but_the_one_named_exception_can_send_mail_and_no_tool_offers_to
     that stands between a model and an outgoing email."""
     from openclaw import mcp_server
 
-    permitted_file = "invoice_matching.py"
     send_patterns = ("messages().send", "messages() .send", ".send(userId", "drafts().send")
 
-    offenders = []
-    permitted_file_has_send = False
+    found = {}
     for path in (Path(__file__).resolve().parent.parent / "openclaw").glob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        for pattern in send_patterns:
+        function = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("def "):
+                function = line[4:].split("(")[0]
             # Only real call sites: this file's own prose says "never send()", and
             # so do several module docstrings.
-            for line in text.splitlines():
-                if pattern in line and not line.lstrip().startswith("#"):
-                    if path.name == permitted_file:
-                        permitted_file_has_send = True
-                    else:
-                        offenders.append(f"{path.name}: {line.strip()[:80]}")
-    assert not offenders, (
-        f"a Gmail send call exists outside the one ADR-0030 exception: {offenders}"
-    )
-    assert permitted_file_has_send, (
-        "the one permitted send call site (ADR-0030, invoice_matching.send_invoice_request) "
-        "is missing — this test must not pass by the send path having been deleted or moved"
-    )
+            if any(p in line for p in send_patterns) and not line.lstrip().startswith("#"):
+                found.setdefault((path.name, function), []).append(line.strip()[:80])
+    assert {site: len(lines) for site, lines in found.items()} == {
+        ("invoice_matching.py", "send_invoice_request"): 1,
+        ("claim_forms.py", "send_claim_email"): 1,
+    }, f"Gmail send calls must be exactly the two permitted ones: {found}"
+
+    # The Petcover send has one caller: the Send button on the email's card.
+    callers = [
+        path.name
+        for path in (Path(__file__).resolve().parent.parent / "openclaw").glob("*.py")
+        if ".send_claim_email(" in path.read_text(encoding="utf-8")
+    ]
+    assert callers == ["commands.py"], callers
 
     named = [t["name"] for t in mcp_server.TOOLS]
     for tool in named:
@@ -10932,7 +10934,7 @@ def test_a_claim_draft_subject_names_its_claims():
     assert claim_forms._draft_subject("Aari", [12]) == "Vet claim — Aari (#12)"
     # Two submissions for one pet are now distinguishable, which is the whole point.
     assert claim_forms._draft_subject("Aari", [7, 6]) != claim_forms._draft_subject("Aari", [12])
-    # The `Vet claim` prefix survives, so pipeline.DRAFT_SEARCH_LINK still matches.
+    # The `Vet claim` prefix survives, so commands.DRAFT_SEARCH_LINK still matches.
     assert claim_forms._draft_subject("Echo", [3]).startswith("Vet claim")
 
 
@@ -11432,49 +11434,226 @@ def test_flow_condition_choices_are_the_last_year_plus_a_typed_new_one():
     assert _matched_row(cid)["condition_text"] == "Grass seed, left paw"
 
 
-def test_flow_a_complete_claim_is_drafted_for_petcover_and_justin_sends_it():
-    """Step 6: pet, condition and invoice on file make a Gmail DRAFT to Petcover.
-    The app never sends it; the claim is sent only when Justin says he sent it."""
-    from openclaw import pipeline
+@contextlib.contextmanager
+def _petcover_mailbox():
+    """Gmail drafts, in memory. Emails are built and read back as real MIME, and
+    a filled form is kept as the values that were put on it."""
+    import email as email_lib
+    from email.header import decode_header, make_header
+    from types import SimpleNamespace
 
-    _fresh_db()
-    day = _flow_days(10)[0]
-    item = {"description": "Consult", "amount": 50.0}
+    box = SimpleNamespace(drafts={}, sent=[], fail_send=None, made=0)
+    forms = {}
+
+    def fill(data, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(b"form")
+        forms[path] = dict(data)
+
+    def payload(raw):
+        message = email_lib.message_from_bytes(base64.urlsafe_b64decode(raw))
+        return {
+            "headers": [
+                {"name": k, "value": str(make_header(decode_header(v)))} for k, v in message.items()
+            ],
+            "parts": [{"filename": p.get_filename() or ""} for p in message.get_payload()],
+        }
+
+    class Drafts:
+        def create(self, userId, body):
+            def go():
+                box.made += 1
+                made = {"id": f"msg-{box.made}", "payload": payload(body["message"]["raw"])}
+                box.drafts[f"draft-{box.made}"] = made
+                return {"id": f"draft-{box.made}", "message": made}
+
+            return SimpleNamespace(execute=go)
+
+        def list(self, userId, maxResults, pageToken=None):
+            listed = [{"id": d, "message": {"id": m["id"]}} for d, m in box.drafts.items()]
+            return SimpleNamespace(execute=lambda: {"drafts": listed})
+
+        def get(self, userId, id, format):
+            return SimpleNamespace(execute=lambda: {"id": id, "message": box.drafts[id]})
+
+        def delete(self, userId, id):
+            return SimpleNamespace(execute=lambda: box.drafts.pop(id))
+
+        def send(self, userId, body):
+            def go():
+                if box.fail_send:
+                    raise RuntimeError(box.fail_send)
+                box.sent.append(box.drafts.pop(body["id"]))
+                return {"id": f"sent-{len(box.sent)}"}
+
+            return SimpleNamespace(execute=go)
+
+    service = SimpleNamespace(users=lambda: SimpleNamespace(drafts=Drafts))
+    fakes = [
+        (claim_forms.gmail_client, "build_service", lambda: service),
+        (claim_forms, "fill_petcover_form", fill),
+        (claim_forms, "_read_claim_form", lambda path: forms[path]),
+        (config, "CLAIM_OUTPUT_DIR", os.path.join(_tmpdir, "claims")),
+    ]
+    originals = [(obj, name, getattr(obj, name)) for obj, name, _ in fakes]
+    for obj, name, fake in fakes:
+        setattr(obj, name, fake)
+    try:
+        yield box
+    finally:
+        for obj, name, original in originals:
+            setattr(obj, name, original)
+
+
+def _flow_complete_claims(*visits):
+    """(amount, days ago, condition) visits for Aari, ready to be drafted."""
+    ids = []
     with db.get_connection() as conn:
         aari = conn.execute("SELECT id FROM pets WHERE name = 'Aari'").fetchone()["id"]
-        conn.execute("UPDATE pets SET claim_process_defined = 1 WHERE id = ?", (aari,))
-        cid = _insert_matched_claim(
-            conn,
-            "FLOW SHIRE VET",
-            -50.0,
-            day,
-            pet_id=aari,
-            condition="Arthritis",
-            invoice_path="/data/invoices/flow.pdf",
-        )
         conn.execute(
-            "UPDATE vet_claims SET invoice_data = ? WHERE id = ?",
-            (
-                json.dumps({"date": day, "amount": 50.0, "services": "Consult", "items": [item]}),
-                cid,
-            ),
+            "UPDATE pets SET claim_process_defined = 1, claim_email = 'claims@petcover.example' "
+            "WHERE id = ?",
+            (aari,),
         )
+        for n, (amount, ago, condition) in enumerate(visits):
+            day = _flow_days(ago)[0]
+            invoice = Path(_tmpdir) / f"flow-invoice-{n}.pdf"
+            invoice.write_bytes(b"invoice")
+            cid = _insert_matched_claim(
+                conn,
+                "FLOW SHIRE VET",
+                -amount,
+                day,
+                pet_id=aari,
+                condition=condition,
+                invoice_path=str(invoice),
+            )
+            items = [
+                {"description": "Consult", "amount": amount - 1},
+                {"description": "Bandage", "amount": 1.0},
+            ]
+            data = {"date": day, "amount": amount, "services": "Consult", "items": items}
+            conn.execute(
+                "UPDATE vet_claims SET invoice_data = ? WHERE id = ?", (json.dumps(data), cid)
+            )
+            ids.append(cid)
         conn.execute("UPDATE bank_transactions SET vet_flag = 1")
-    drafts = []
-    originals = claim_forms.fill_petcover_form, claim_forms.create_claim_draft
-    claim_forms.fill_petcover_form = lambda data, path: None
-    claim_forms.create_claim_draft = lambda **kw: drafts.append(kw) or "flow-draft"
-    try:
-        with _flow_world() as world:
-            pipeline.run_once()
-    finally:
-        claim_forms.fill_petcover_form, claim_forms.create_claim_draft = originals
-    assert len(drafts) == 1 and _matched_row(cid)["status"] == "drafted", drafts
-    assert world.sent == [], "a Petcover claim is never sent by the app"
-    text, buttons = world.cards[-1]
-    assert "ready to send" in text and buttons[0]["command"] == f"/mark {cid} sent", world.cards
-    commands_dispatch("mark", f"{cid} sent")
-    assert _matched_row(cid)["status"] == "sent"
+    return ids
+
+
+def test_flow_a_complete_claim_becomes_an_email_card_and_goes_on_justins_tap():
+    """Step 6: pet, condition and invoice on file make a Gmail draft and ONE card
+    showing that email: who it goes to, what the form says, and each invoice.
+    Nothing goes to Petcover until Justin taps Send on it (2026-12-23)."""
+    from openclaw import commands, pipeline
+
+    _fresh_db()
+    first, second = _flow_complete_claims((50.0, 10, "Arthritis"), (70.5, 5, "Ear infection"))
+    with _flow_world() as world, _petcover_mailbox() as box:
+        pipeline.run_once()
+        pipeline.run_once()  # a second tick neither sends nor asks again
+        assert box.sent == [] and world.sent == [], "nothing goes without a tap"
+        assert [_matched_row(i)["status"] for i in (first, second)] == ["drafted"] * 2
+        assert len(box.drafts) == 1 and len(world.cards) == 1, world.cards
+
+        text, buttons = world.cards[0]
+        for expected in (
+            "To: claims@petcover.example",
+            f"(#{first}, #{second})",
+            "claim form + 2 invoices",
+            "Arthritis",
+            "$50.00",
+            "Ear infection",
+            "$70.50",
+            "Total claimed: $120.50",
+            "Consult, Bandage",
+        ):
+            assert expected in text, (expected, text)
+        send = buttons[0]
+        assert send["label"] == "📧 Send to Petcover" and len(send["command"].encode()) <= 58, send
+        assert commands.actions_cards()[-1]["buttons"][0] == send, "/actions shows the same card"
+
+        verb, _, args = send["command"].lstrip("/").partition(" ")
+        out = commands_dispatch(verb, args)["text"]
+        assert len(box.sent) == 1 and "Sent to claims@petcover.example" in out, out
+        again = commands_dispatch(verb, args)["text"]
+        assert len(box.sent) == 1 and "already sent" in again, "a second tap sends nothing"
+    assert [_matched_row(i)["status"] for i in (first, second)] == ["sent"] * 2
+
+
+def test_a_petcover_email_goes_only_exactly_as_the_card_showed_it():
+    """A claim email cannot be recalled. An old card, a claim or draft changed
+    after the card, or a draft gone from Gmail sends nothing, and an unconfirmed
+    send is never recorded as sent."""
+    from openclaw import commands
+
+    _fresh_db()
+    (cid,) = _flow_complete_claims((50.0, 10, "Send the emails"))
+    with _petcover_mailbox() as box:
+        claim_forms.process_claim(cid)
+        old = commands.email_card(cid)["buttons"][0]["command"].partition(" ")[2]
+
+        # Correcting the condition answers with the new email's card at once.
+        out = commands_dispatch("mark", f"{cid} Dental disease")
+        card = out["cards"][0]
+        assert "🩺 Dental disease" in card["text"] and "Send the emails" not in card["text"]
+        current = card["buttons"][0]["command"].partition(" ")[2]
+        out = commands_dispatch("submit", old)
+        assert box.sent == [] and "out of date" in out["cards"][0]["text"], out
+        assert out["cards"][0]["buttons"][0]["command"] == f"/submit {current}"
+        for typed in ("", str(cid)):
+            commands_dispatch("submit", typed)
+        assert box.sent == [], "typing the command is not the tap"
+
+        def refused(why):
+            out = commands_dispatch("submit", current)
+            said = out["text"] or out["cards"][0]["text"]
+            assert box.sent == [] and "Nothing was sent" in said and why in said, (why, said)
+            assert _matched_row(cid)["status"] == "drafted"
+
+        # The claim moved on after its form was filled.
+        with db.get_connection() as conn:
+            aari = _matched_row(cid)["pet_id"]
+            echo = conn.execute("SELECT id FROM pets WHERE name = 'Echo'").fetchone()["id"]
+            conn.execute("UPDATE vet_claims SET pet_id = ? WHERE id = ?", (echo, cid))
+        refused("The form is for Aari")
+        labels = [b["label"] for b in commands.email_card(cid)["buttons"]]
+        assert "📧 Send to Petcover" not in labels, labels
+        with db.get_connection() as conn:
+            conn.execute("UPDATE vet_claims SET pet_id = ? WHERE id = ?", (aari, cid))
+            stored = _matched_row(cid)["invoice_data"]
+            conn.execute(
+                "UPDATE vet_claims SET invoice_data = json_set(invoice_data, '$.amount', 40.0)"
+            )
+        refused("The claim changed")
+        with db.get_connection() as conn:
+            conn.execute("UPDATE vet_claims SET invoice_data = ?", (stored,))
+
+        # The draft in Gmail is not the one on the card.
+        (draft_id, message), *_ = box.drafts.items()
+        good = message["payload"]
+        for name, value, why in (
+            ("to", "someone@else.example", "addressed to"),
+            ("subject", "Vet claim — Aari (#999)", "subject"),
+            ("cc", "someone@else.example", "copies in"),
+        ):
+            others = [h for h in good["headers"] if h["name"].lower() != name]
+            headers = [*others, {"name": name, "value": value}]
+            message["payload"] = {**good, "headers": headers}
+            refused(why)
+        message["payload"] = {**good, "parts": good["parts"][:-1]}
+        refused("attachments")
+        message["payload"] = good
+        del box.drafts[draft_id]
+        refused("no longer in Gmail")
+        box.drafts[draft_id] = message
+
+        box.fail_send = "timed out"
+        out = commands_dispatch("submit", current)["text"]
+        assert "did not confirm" in out and _matched_row(cid)["status"] == "drafted", out
+        box.fail_send = None
+        commands_dispatch("submit", current)
+        assert len(box.sent) == 1 and _matched_row(cid)["status"] == "sent"
 
 
 def test_a_chat_message_never_becomes_a_condition_on_its_own():
@@ -11532,14 +11711,15 @@ def test_correcting_a_drafted_condition_replaces_the_gmail_draft():
             "invoice_data = json_set(invoice_data, '$.services', 'Consult')"
         )
         conn.execute("UPDATE bank_transactions SET vet_flag = 1")
-    shown = []
-    pipeline.notify_claim_states(send_fn=lambda t, markup=None: shown.append((t, markup)))
-    text, buttons = shown[0]
-    assert "🩺 For: Send the emails" in text, "a wrong condition must be visible before sending"
-    assert f"/mark {wrong}" in [b["command"] for b in buttons], buttons
-
-    forms, deleted = [], []
-    names = ("discard_claim_draft", "fill_petcover_form", "create_claim_draft")
+    on_form = {"pet_name": "Aari", "condition_1": "Send the emails", "charge_1": "50.0"}
+    on_form |= {"condition_2": "Arthritis", "charge_2": "50.0"}
+    shown, forms, deleted = [], [], []
+    names = (
+        "discard_claim_draft",
+        "fill_petcover_form",
+        "create_claim_draft",
+        "_read_claim_form",
+    )
     originals = [getattr(claim_forms, n) for n in names]
 
     def gmail_down(message_id):
@@ -11548,19 +11728,25 @@ def test_correcting_a_drafted_condition_replaces_the_gmail_draft():
     claim_forms.discard_claim_draft = gmail_down
     claim_forms.fill_petcover_form = lambda data, path: forms.append(data)
     claim_forms.create_claim_draft = lambda **kw: "new"
+    claim_forms._read_claim_form = lambda path: forms[-1] if forms else on_form
     try:
+        pipeline.notify_claim_states(send_fn=lambda t, markup=None: shown.append((t, markup)))
+        text, buttons = shown[0]
+        assert "🩺 Send the emails" in text, "a wrong condition must be visible before sending"
+        assert f"/mark {wrong}" in [b["command"] for b in buttons], buttons
+
         out = commands_dispatch("mark", f"{wrong} Dental disease")["text"]
         row = _matched_row(wrong)
         assert "not changed" in out and row["condition_text"] == "Send the emails", out
         assert row["draft_id"] == "old" and row["status"] == "drafted" and not forms
 
         claim_forms.discard_claim_draft = deleted.append
-        out = commands_dispatch("mark", f"{wrong} Dental disease")["text"]
+        out = commands_dispatch("mark", f"{wrong} Dental disease")["cards"][0]["text"]
         commands_dispatch("mark", f"{wrong} Dental disease")  # a second tap rebuilds nothing
     finally:
         for name, original in zip(names, originals):
             setattr(claim_forms, name, original)
-    assert deleted == ["old"] and len(forms) == 1, (deleted, forms)
+    assert deleted == ["old"] and len(forms) == 1, (deleted, len(forms))
     assert [forms[0]["condition_1"], forms[0]["condition_2"]] == ["Dental disease", "Arthritis"]
     assert "old condition is deleted" in out, out
     for cid in (wrong, sibling):

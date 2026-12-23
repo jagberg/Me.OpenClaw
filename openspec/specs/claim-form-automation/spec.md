@@ -53,14 +53,26 @@ When per-item condition assignments are recorded, the fill SHALL emit one form r
 - **WHEN** a claim has item assignments of $390 to one condition and $135 to another
 - **THEN** the form has two condition rows charged $390 and $135
 
-### Requirement: Draft, never auto-send, the claim email
-The system SHALL create a Gmail draft addressed to the insurer with the filled claim form attached, and SHALL NOT call Gmail's send endpoint on Justin's behalf. Once Justin sends it himself, the claim SHALL advance to `sent` so `claim-status-tracking` has something to attach Petcover's replies to.
+### Requirement: Draft the claim email, and send it only on Justin's tap
+The system SHALL create a Gmail draft addressed to the insurer with the filled claim form attached, and SHALL send it only when Justin taps Send on that email's Telegram card (ADR-0034). It SHALL send the existing draft, and only if the draft still matches the card. Once it is sent, by the card or by Justin himself, the claim SHALL advance to `sent` so `claim-status-tracking` has something to attach Petcover's replies to.
 
 *Correction (2026-07-25): earlier text here said "using the `gmail.send`-scoped draft API". The scope is `gmail.compose`. Worth being exact, because `gmail.compose` does grant send capability — the no-send guarantee is enforced by our code, not by the token. See `email-ingestion`.*
 
 #### Scenario: Claim drafted
 - **WHEN** a claim reaches `drafted`
 - **THEN** a Gmail draft exists with the filled form attached, and both dashboard and Telegram surface it for Justin to review and send
+
+#### Scenario: Justin taps Send
+- **WHEN** Justin taps Send on the current card
+- **THEN** that draft is sent once and every claim in it advances to `sent`
+
+#### Scenario: The email is not what the card showed
+- **WHEN** the card is out of date, the claim changed after the form was filled, or the Gmail draft differs or is gone
+- **THEN** nothing is sent and Justin is told why
+
+#### Scenario: Gmail does not confirm the send
+- **WHEN** the send call fails
+- **THEN** the claim stays `drafted` and Justin is told to check his Sent folder
 
 #### Scenario: Draft creation fails
 - **WHEN** the Gmail draft-create call fails

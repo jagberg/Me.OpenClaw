@@ -8,7 +8,7 @@ See ADR-0004 (polling over push/watch).
 ## Requirements
 
 ### Requirement: Gmail access is read plus drafts, and the no-send guarantee is code-enforced
-The system SHALL authenticate to Gmail via OAuth. Requested scopes are `gmail.readonly` and `gmail.compose`. The system SHALL NEVER call `send()` on the Gmail API — drafts only, for Justin to review and send himself.
+The system SHALL authenticate to Gmail via OAuth. Requested scopes are `gmail.readonly` and `gmail.compose`. The system SHALL call Gmail's send only at two named places, each on Justin's tap: vet invoice requests (ADR-0030) and Petcover claims (ADR-0034). All other mail SHALL be drafts.
 
 **This supersedes the original requirement, and weakens it — recorded rather than quietly replaced.**
 
@@ -19,7 +19,7 @@ The important nuance is that `gmail.compose` **does** grant send capability. So:
 - **before**: sending was impossible because the token could not do it — enforced by Google;
 - **now**: sending is possible for the token and simply never invoked — enforced by our own code.
 
-The guarantee is therefore behavioural, not structural. What backs it: `send()` appears nowhere in `app/openclaw/` (verified 2026-07-25), it is a hard rule in `CLAUDE.md`, and it is the project's most-repeated constraint. A narrower alternative (`gmail.addons.current.action.compose`, or drafts via a separate restricted identity) was never evaluated — that is an **unrecorded gap**, not a decision.
+The guarantee is therefore behavioural, not structural. What backs it: a golden test allows exactly those two calls, it is a hard rule in `CLAUDE.md`, and it is the project's most-repeated constraint. A narrower alternative (`gmail.addons.current.action.compose`, or drafts via a separate restricted identity) was never evaluated — that is an **unrecorded gap**, not a decision.
 
 #### Scenario: Initial OAuth consent
 - **WHEN** the service is authorized for the first time (`scripts/gmail_auth.py`)

@@ -125,12 +125,6 @@ def _ensure_gmail_auth(send_fn=None) -> bool:
 # importing pipeline from there would be circular (pipeline imports gmail_ingest).
 PETCOVER_STATUS_SENDERS = config.PETCOVER_STATUS_SENDERS
 
-# A specific Gmail draft can't be deep-linked on mobile (the #drafts/<id>
-# anchor is desktop-web only, and Gmail's app URL scheme has no open-draft-by-id
-# path). So notifications are self-contained — the claim summary is IN the
-# message — and the link just filters Drafts by subject as a best-effort jump.
-DRAFT_SEARCH_LINK = "https://mail.google.com/mail/u/0/#search/in%3Adrafts+subject%3A%22Vet+claim%22"
-
 # Statuses worth pushing to Justin's phone. Urgent = he has to act (blocked
 # claim, insurer waiting on him); the rest are informational lifecycle updates.
 NOTIFY_STATUSES = (
@@ -197,39 +191,6 @@ def _submission_label(group) -> str:
     ids = ", ".join(f"#{c['id']}" for c in group)
     ref = group[0]["petcover_reference"] or claim_status.submission_group_id(c["id"] for c in group)
     return f"{ref} ({pet} {ids})"
-
-
-def _summarize_drafted(group) -> str:
-    pet = group[0]["pet_name"] or "your pet"
-    lines, total = [], 0.0
-    for c in sorted(group, key=lambda r: r["txn_date"]):
-        invoice = json.loads(c["invoice_data"]) if c["invoice_data"] else {}
-        amount = invoice.get("amount")
-        services = invoice.get("services")
-        if isinstance(services, list):
-            services = ", ".join(str(s) for s in services)
-        # trim the parenthetical split-notes off the service text for brevity
-        service = (services or c["condition_text"] or "claim").split(" (")[0].strip()
-        date = invoice.get("date") or c["txn_date"]
-        line = f"  • #{c['id']} {date} — {service}"
-        if amount is not None:
-            total += float(amount)
-            line += f" — ${float(amount):.2f}"
-        # What the form says, so a wrong one is caught before the email goes.
-        lines.append(
-            line + (f"\n     🩺 For: {c['condition_text']}" if c["condition_text"] else "")
-        )
-    count = len(group)
-    gid = claim_status.submission_group_id(c["id"] for c in group)
-    header = f"{pet}'s vet claim {gid} — ready to send ({count} item{'s' if count > 1 else ''}, ${total:.2f})"
-    return "\n".join(
-        [
-            header,
-            *lines,
-            f'Open the Gmail app → Drafts (subject "Vet claim — {pet}"):',
-            DRAFT_SEARCH_LINK,
-        ]
-    )
 
 
 def _needs_condition(claim) -> bool:
@@ -323,8 +284,6 @@ def _summarize_group(group) -> str | None:
         if _needs_condition(group[0]):
             return _summarize_needs_condition(group[0])
         return _summarize_matched_flag(group[0], label)
-    if status == "drafted":
-        return _summarize_drafted(group)
     if status == "info_requested":
         # Who owes the document changes what Justin does — chase the clinic, or
         # answer it himself. Same wording as the dashboard chip.
@@ -514,21 +473,16 @@ def notify_claim_states(send_fn=None) -> None:
         )
         if not changed:
             continue
-        text = _summarize_group(group)
+        lead = group[0]
+        email = commands.email_card(lead["id"]) if lead["status"] == "drafted" else None
+        text = email["text"] if email else _summarize_group(group)
         if text is None:
             continue
-        # Attach the right inline controls: drafted → one-tap Mark-sent;
+        # Attach the right inline controls: drafted → the email's own buttons;
         # matched-needs-condition → past-condition pick-list + type-your-own.
-        lead = group[0]
         suspicious = lead["flag"] and "possible additional invoice" in lead["flag"]
-        if lead["status"] == "drafted":
-            markup = commands._action_buttons(
-                {
-                    "kind": "mark_sent",
-                    "claim_id": lead["id"],
-                    "claim_ids": [c["id"] for c in group],
-                }
-            )
+        if email:
+            markup = email["buttons"]
         elif lead["status"] == "matched" and suspicious:
             markup = commands._action_buttons(
                 {"kind": "unmatch", "claim_id": lead["id"]}

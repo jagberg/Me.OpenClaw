@@ -4,7 +4,7 @@ Personal assistant that watches for vet expenses and does the insurance-claim le
 
 Built for one household (two dogs, two insurers). Three promises it never breaks:
 
-- **Never sends email.** Gmail drafts only — Justin reviews and hits send himself.
+- **Never sends email on its own.** Two kinds go out, each only when Justin taps its button: an invoice request to a vet (ADR-0030) and a claim to Petcover (ADR-0034). Everything else is a Gmail draft.
 - **Never stores bank logins.** Transactions arrive via manual NetBank CSV upload — the dashboard, or a document sent to the Telegram bot (`/upload_tx` to import a just-sent file; a caption-less document is also picked up directly when the gateway's dispatch hooks fire).
 - **Never guesses required claim fields.** Anything it can't derive from a document (the claimed condition, an ambiguous pet) is flagged and asked — on Telegram and the dashboard — not inferred.
 
@@ -38,7 +38,7 @@ claim_forms ── slice the claim's own invoice pages into /data/invoices,
         │      fill the Petcover PDF form, batch up to 4 same-pet claims,
         │      create ONE Gmail draft (form + invoices attached)
         ▼
-Justin sends the draft (manually, always)
+email card on Telegram ── recipient, form contents and invoices; Justin taps Send
         ▼
 claim_status ── poll Petcover replies: learn their claim reference from the
         │       acknowledgement, log every event append-only, parse settlement
@@ -116,7 +116,7 @@ For each unmatched vet charge, `invoice_matching`:
 
 | Service | What for | What's sent | Auth |
 |---|---|---|---|
-| **Gmail API** (Google) | Search/read mail + attachments; create/update **drafts**; never `send()` | Search queries (merchant names, dates), message/attachment reads; drafts containing filled claim PDFs | OAuth token in `app/data/token.json` (testing-app 7-day expiry; re-auth: `python scripts/gmail_auth.py`) |
+| **Gmail API** (Google) | Search/read mail + attachments; create/update **drafts**; send only on Justin's tap (ADR-0030, ADR-0034) | Search queries (merchant names, dates), message/attachment reads; drafts containing filled claim PDFs | OAuth token in `app/data/token.json` (testing-app 7-day expiry; re-auth: `python scripts/gmail_auth.py`) |
 | **Gemini** (Google, free tier) — **the default LLM since 2026-08-04** | Invoice text extraction; vision OCR of scanned invoice PDFs (always, regardless of provider); the gateway agent's chat turns (`gemini/gemini-2.5-flash`) | Email/PDF text of candidate invoice emails; downscaled JPEGs of scan pages; chat prompts | `GEMINI_API_KEY` |
 | ↳ four Gemini models are called, not one | `gemini-2.5-flash` is the primary; on daily exhaustion the chain falls through to `gemini-3.6-flash` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`, each with its own budget, and the reply says which one answered (ADR-0017). Text extraction goes through Gemini's own SDK; the chat tool loop goes through Google's OpenAI-compatible surface at `/v1beta/openai` | Same as above | Same key |
 | **Groq** (configured, currently unreachable) | Was the default LLM. This network is **blocked by Groq**: a request with no auth header at all gets `403 "Access denied. Please check your network settings."` Left configured so a network that can reach it costs one line — ADR-0009's 2026-08-04 amendment | Same as Gemini's text calls | `GROQ_API_KEY` |

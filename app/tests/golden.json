@@ -71,9 +71,9 @@
     "rule": "An undeclared status move is refused and flagged, never applied",
     "sha256": "0ab4dbcb44ced42e"
   },
-  "test_nothing_but_the_one_named_exception_can_send_mail_and_no_tool_offers_to": {
-    "rule": "Only send_invoice_request may send mail (ADR-0030)",
-    "sha256": "4157df7f8eb83f82"
+  "test_only_the_two_named_exceptions_can_send_mail_and_no_tool_offers_to": {
+    "rule": "Drafts only, except two send sites reached by Justin's tap: vet request (ADR-0030), Petcover claim (ADR-0034)",
+    "sha256": "53fb63925e52c0f5"
   },
   "test_maybe_send_invoice_request_success_sets_flag_and_timestamp": {
     "rule": "An invoice request is sent only after Justin taps Request (ADR-0030 amendment)",
@@ -135,9 +135,13 @@
     "rule": "Flow 4: conditions offered are that pet's last 12 months plus a free-text new one",
     "sha256": "6d33d365e8ea2c8a"
   },
-  "test_flow_a_complete_claim_is_drafted_for_petcover_and_justin_sends_it": {
-    "rule": "Flow 5: a complete claim becomes a Gmail draft; only Justin sends it",
-    "sha256": "93a38b7d5acc8ee1"
+  "test_flow_a_complete_claim_becomes_an_email_card_and_goes_on_justins_tap": {
+    "rule": "Flow step 6: a complete claim becomes one email card, and goes to Petcover only on Justin's tap (ADR-0034)",
+    "sha256": "95ca2682934b2032"
+  },
+  "test_a_petcover_email_goes_only_exactly_as_the_card_showed_it": {
+    "rule": "A Petcover email is sent once, only as the card showed it, and never recorded as sent unless Gmail confirms (ADR-0034)",
+    "sha256": "a1193ad629d910a8"
   },
   "test_one_tap_assigns_every_claim_from_the_vet_and_asks_each_condition_once": {
     "rule": "One tap assigns every claim from a vet, then each condition is asked once",
@@ -157,6 +161,6 @@
   },
   "test_correcting_a_drafted_condition_replaces_the_gmail_draft": {
     "rule": "Correcting a drafted claim's condition replaces its Gmail draft; a wrong draft never stays sendable",
-    "sha256": "c30aa883ebd11a77"
+    "sha256": "497d5511d3d9aabe"
   }
 }

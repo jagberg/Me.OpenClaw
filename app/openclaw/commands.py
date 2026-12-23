@@ -250,6 +250,11 @@ def _esc_html(s: str) -> str:
     return html.escape(s or "", quote=False)
 
 
+# A specific Gmail draft can't be deep-linked on mobile (the #drafts/<id> anchor
+# is desktop-web only, and Gmail's app URL scheme has no open-draft-by-id path).
+# So the card carries the email's contents, and this only filters Drafts.
+DRAFT_SEARCH_LINK = "https://mail.google.com/mail/u/0/#search/in%3Adrafts+subject%3A%22Vet+claim%22"
+
 _ACTION_EMOJI = {
     "split_proposal": "🔀",
     "unmatch": "❌",
@@ -303,13 +308,8 @@ def _invoice_lines(claim_id: int) -> list[str]:
     data = json.loads(c["invoice_data"]) if c["invoice_data"] else None
     lines = []
     if data:
-        items = sorted(
-            (i for i in data.get("items") or [] if (i.get("amount") or 0) > 0),
-            key=lambda i: -i["amount"],
-        )
-        done = ", ".join(i["description"] for i in items[:3]) or data.get("services") or ""
-        more = f" (+{len(items) - 3} more)" if len(items) > 3 else ""
-        lines.append(f"📄 Invoice received{': ' + _clip(done + more, 160) if done else ''}")
+        done = _what_was_done(data)
+        lines.append(f"📄 Invoice received{': ' + done if done else ''}")
     else:
         lines.append("❌ No invoice yet")
         if c["invoice_request_sent_at"]:
@@ -331,8 +331,85 @@ def _invoice_lines(claim_id: int) -> list[str]:
     return lines
 
 
+def _what_was_done(invoice: dict) -> str:
+    items = sorted(
+        (i for i in invoice.get("items") or [] if (i.get("amount") or 0) > 0),
+        key=lambda i: -i["amount"],
+    )
+    done = ", ".join(i["description"] for i in items[:3]) or invoice.get("services") or ""
+    if isinstance(done, list):
+        done = ", ".join(map(str, done))
+    more = f" (+{len(items) - 3} more)" if len(items) > 3 else ""
+    return _clip(done + more, 160)
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def email_card(claim_id: int) -> dict | None:
+    """The Petcover email as Justin approves it (2026-12-23: "an email card that
+    shows a invoice summary and what is being sent to petcover which I can
+    confirm and once done then send the email on my behalf"). One card per
+    email, however many claims it holds. None when the claim is not drafted.
+
+    Send carries the id of the exact draft shown, so an old card can never send
+    a newer email (ADR-0034). It is left off when the email no longer matches
+    the claim."""
+    email = claim_forms.claim_email(claim_id)
+    if email is None:
+        return None
+    ids = [c["id"] for c in email["claims"]]
+    invoices = len(email["files"]) - 1
+    lines = [
+        f"📧 EMAIL TO PETCOVER · {claim_status.submission_group_id(ids)}",
+        f"To: {email['to']}",
+        f"Subject: {email['subject']}",
+        f"Attached: claim form + {invoices} invoice{'' if invoices == 1 else 's'}",
+        "",
+        "The claim form says:",
+        *(f"  🩺 {r['condition']} · {r['date']} · ${r['charge']:,.2f}" for r in email["form"]),
+    ]
+    if len(email["form"]) > 1:
+        lines.append(f"  Total claimed: ${sum(r['charge'] for r in email['form']):,.2f}")
+    lines += ["", "Invoices:" if invoices > 1 else "Invoice:"]
+    for c in email["claims"]:
+        invoice = c["invoice"]
+        amount = invoice.get("amount")
+        lines.append(
+            f"  📄 #{c['id']} · {invoice.get('date') or c['txn_date']} · "
+            f"{claim_card._vet_name(c['merchant'])}"
+            + (f" · ${amount:,.2f}" if amount is not None else "")
+        )
+        done = _what_was_done(invoice)
+        if done:
+            lines.append(f"     {done}")
+    lines.append("")
+    buttons = _action_buttons({"kind": "mark_sent", "claim_id": claim_id, "claim_ids": ids})
+    if email["problem"]:
+        lines.append(f"⚠️ Not ready to send: {email['problem']}. Tap Change condition to redo it.")
+    else:
+        lines.append("Nothing goes to Petcover until you tap Send. A sent email can't be undone.")
+        send = _command_button("📧 Send to Petcover", f"/submit {claim_id} {email['message_id']}")
+        buttons.insert(0, send)
+    lines.append(f"Files: Gmail Drafts {DRAFT_SEARCH_LINK}")
+    return {"text": "\n".join(lines), "buttons": buttons}
+
+
+def _with_email_card(text: str, claim_id: int) -> dict:
+    """A reply, with the email card on it when that answer left an email ready.
+    Marked as notified, so the next tick does not send the same card again."""
+    card = email_card(claim_id)
+    if card is None:
+        return {"text": text, "cards": []}
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE vet_claims SET telegram_notified_status = status, "
+            "telegram_notified_flag = flag WHERE status = 'drafted' "
+            "AND draft_id = (SELECT draft_id FROM vet_claims WHERE id = ?)",
+            (claim_id,),
+        )
+    return {"text": "", "cards": [{**card, "text": f"{text}\n\n{card['text']}"}]}
 
 
 def condition_card(claim_id: int) -> dict | None:
@@ -369,6 +446,9 @@ def _ask_new_condition(claim_id: int) -> dict:
     choices = _action_buttons(
         {"kind": "set_condition", "claim_id": claim_id, "pet_id": row["pet_id"]}
     )[:-1]
+    # Picking the same condition again rebuilds an email that no longer matches
+    # its claim, so it is only hidden while the email is good.
+    redo = (claim_forms.claim_email(claim_id) or {}).get("problem")
     return {
         "text": "",
         "cards": [
@@ -378,7 +458,7 @@ def _ask_new_condition(claim_id: int) -> dict:
                 "buttons": [
                     b
                     for b in choices
-                    if b["command"] != f"/mark {claim_id} {row['condition_text']}"
+                    if redo or b["command"] != f"/mark {claim_id} {row['condition_text']}"
                 ],
             }
         ],
@@ -654,12 +734,12 @@ def _action_buttons(action: dict) -> list[dict]:
     kind, claim_id = action["kind"], action["claim_id"]
     if kind == "mark_sent":
         ids = action.get("claim_ids") or [claim_id]
-        return [_command_button("✅ Mark sent", f"/mark {claim_id} sent")] + [
+        return [
             _command_button(
                 "✏️ Change condition" if len(ids) == 1 else f"✏️ Change #{i} condition", f"/mark {i}"
             )
             for i in ids
-        ]
+        ] + [_command_button("✅ I sent it myself", f"/mark {claim_id} sent")]
     if kind == "assign_pet":
         buttons = [
             _command_button(f"🐾 {name}", f"/pet {claim_id} {name}") for name in db.list_pet_names()
@@ -754,7 +834,11 @@ def actions_cards() -> list[dict]:
             "No button can fix this; it needs the insurer's claim process on file."
         )
 
-    tap_cards = [{"text": _action_card_text(a), "buttons": _action_buttons(a)} for a in shown]
+    tap_cards = [
+        (a["kind"] == "mark_sent" and email_card(a["claim_id"]))
+        or {"text": _action_card_text(a), "buttons": _action_buttons(a)}
+        for a in shown
+    ]
     if not tap_cards:
         # Everything is blocked. The notes ARE the answer, and there is nothing
         # to tap — but it still has to be said.
@@ -822,7 +906,11 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
         return {"text": "Not authorized.", "cards": []}
 
     if name == "confirm":
-        return {"text": internal_api.confirm_proposal(args)["message"], "cards": []}
+        outcome = internal_api.confirm_proposal(args)
+        saved = proposals.get(int(args)) if outcome["ok"] else None
+        if saved and saved["action"] == "set_condition":
+            return _with_email_card(outcome["message"], saved["claim_id"])
+        return {"text": outcome["message"], "cards": []}
 
     if name == "history":
         try:
@@ -847,6 +935,18 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
         if not ids:
             return {"text": "Usage: /request <claim id>[,<claim id>...]", "cards": []}
         return {"text": "\n".join(pipeline.request_invoices(ids)), "cards": []}
+    if name == "submit":
+        # `/submit <claim id> <message id of the draft the card showed>`: only
+        # ever a button. Typed without the second half it sends nothing.
+        if claim_id is None or not rest:
+            return {
+                "text": "Send an email with the button on its card. /actions shows the cards.",
+                "cards": [],
+            }
+        result = claim_forms.send_claim_email(claim_id, rest)
+        if result.get("stale"):
+            return _with_email_card(result["message"], claim_id)
+        return {"text": result["message"], "cards": []}
     if name == "vetemail":
         # `/vetemail <claim id> <email>` takes the merchant from the claim, so the
         # key is the bank's exact spelling -- which is what the lookup matches on,
@@ -928,6 +1028,7 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
             if result.get("ok") and rest.lower() not in RESERVED_MARK_WORDS:
                 proposals.supersede("set_condition", claim_id)
                 _stop_waiting_for_condition(username_chat(username), claim_id)
+                return _with_email_card(result["message"], claim_id)
             return {"text": result["message"], "cards": []}
         if name == "resolve":
             return {"text": handle_resolved(username, claim_id)["message"], "cards": []}

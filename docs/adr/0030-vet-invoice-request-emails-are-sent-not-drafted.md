@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-08-11
+- Note: ADR-0034 (2026-12-23) adds a second permitted call site, for Petcover claims.
 
 ## Context
 

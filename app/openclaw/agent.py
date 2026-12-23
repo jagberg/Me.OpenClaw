@@ -42,7 +42,8 @@ _BASE_SYSTEM_PROMPT = (
     "reconcile_sent_invoice_requests.\n"
     "- To change anything, call a propose_* tool. It does NOT act — it queues a confirmation the "
     "user must tap. Never claim an action is done; say it's awaiting confirmation.\n"
-    "- Never send email (drafts only) and never invent a required field such as a condition. If a "
+    "- You cannot send email. A claim goes to Petcover when Justin taps Send on its card: tell him "
+    "to use /actions. Never invent a required field such as a condition. If a "
     "detail is missing, ask for it.\n"
     "- If a target claim is ambiguous or not found, ask the user to clarify. Do not guess.\n"
     # Live 2026-07-27: replying to the ASSIGN PET card, the model had no way to
