@@ -108,8 +108,8 @@
     "sha256": "56809a19566cf302"
   },
   "test_a_pending_condition_flow_claims_the_next_typed_message_and_then_releases": {
-    "rule": "A typed condition is stored verbatim, no model in between",
-    "sha256": "83bd993acae19a9c"
+    "rule": "A typed condition is kept verbatim, no model in between, and saved only on a Save tap",
+    "sha256": "9ce448ff9a42c929"
   },
   "test_flow_an_upload_searches_email_and_marks_what_it_cannot_find": {
     "rule": "Flow 1: a CSV upload scans email; what it cannot find is marked email required, and nothing is sent",
@@ -133,7 +133,7 @@
   },
   "test_flow_condition_choices_are_the_last_year_plus_a_typed_new_one": {
     "rule": "Flow 4: conditions offered are that pet's last 12 months plus a free-text new one",
-    "sha256": "1b374d7c29f8d4b0"
+    "sha256": "6d33d365e8ea2c8a"
   },
   "test_flow_a_complete_claim_is_drafted_for_petcover_and_justin_sends_it": {
     "rule": "Flow 5: a complete claim becomes a Gmail draft; only Justin sends it",
@@ -150,5 +150,13 @@
   "test_a_claim_never_exceeds_its_invoice_total": {
     "rule": "A claim never exceeds its invoice total",
     "sha256": "31edeb19ff1e4c10"
+  },
+  "test_a_chat_message_never_becomes_a_condition_on_its_own": {
+    "rule": "A chat message never becomes a condition without a Save tap (#31, \"Send the emails\")",
+    "sha256": "b225fe3587d5ba0c"
+  },
+  "test_correcting_a_drafted_condition_replaces_the_gmail_draft": {
+    "rule": "Correcting a drafted claim's condition replaces its Gmail draft; a wrong draft never stays sendable",
+    "sha256": "c30aa883ebd11a77"
   }
 }

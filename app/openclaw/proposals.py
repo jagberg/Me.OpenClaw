@@ -163,7 +163,10 @@ def execute(proposal: dict) -> str:
     if action == "mark_sent":
         return claim_status.mark_sent(claim_id)["message"]
     if action == "set_condition":
-        return claim_forms.set_condition_text(claim_id, arg)["message"]
+        result = claim_forms.set_condition_text(claim_id, arg)
+        if not result["ok"]:  # raised so the card stays open and can be tapped again
+            raise RuntimeError(result["message"])
+        return result["message"]
     if action == "assign_pet":
         return claim_forms.assign_pet(claim_id, arg)["message"]
     if action == "mark_resolved":

@@ -510,7 +510,7 @@ def test_second_tap_on_a_sent_batch_reads_as_a_no_op():
 
 
 def test_batch_action_card_is_one_card_naming_every_member():
-    """One card, one button, and the members itemised — they differ in amount and
+    """One card, one Mark sent button, and the members itemised — they differ in amount and
     condition, so a single summary line would hide what's in the email."""
     a = _seed_drafted_claim("CARD VET A", draft_id="draft-card-1", pet_name="CardPet")
     b = _seed_drafted_claim("CARD VET B", draft_id="draft-card-1", pet_name="CardPet")
@@ -530,7 +530,12 @@ def test_batch_action_card_is_one_card_naming_every_member():
     buttons = [btn for row in keyboard.inline_keyboard for btn in row]
     # `cmd:` wraps the gateway's own command string — one card builder, two
     # renderings, so the PTB tap and the gateway tap cannot diverge.
-    assert len(buttons) == 1 and buttons[0].callback_data == f"cmd:/mark {min(a, b)} sent"
+    # One tap sends the submission; each member's condition can still be corrected.
+    assert [btn.callback_data for btn in buttons] == [
+        f"cmd:/mark {min(a, b)} sent",
+        f"cmd:/mark {min(a, b)}",
+        f"cmd:/mark {max(a, b)}",
+    ]
     telegram_bot.handle_sent(AUTHORIZED_USER, int(buttons[0].callback_data.split(" ")[1]))
     with db.get_connection() as conn:
         statuses = [

@@ -211,11 +211,14 @@ def _summarize_drafted(group) -> str:
         # trim the parenthetical split-notes off the service text for brevity
         service = (services or c["condition_text"] or "claim").split(" (")[0].strip()
         date = invoice.get("date") or c["txn_date"]
+        line = f"  • #{c['id']} {date} — {service}"
         if amount is not None:
             total += float(amount)
-            lines.append(f"  • #{c['id']} {date} — {service} — ${float(amount):.2f}")
-        else:
-            lines.append(f"  • #{c['id']} {date} — {service}")
+            line += f" — ${float(amount):.2f}"
+        # What the form says, so a wrong one is caught before the email goes.
+        lines.append(
+            line + (f"\n     🩺 For: {c['condition_text']}" if c["condition_text"] else "")
+        )
     count = len(group)
     gid = claim_status.submission_group_id(c["id"] for c in group)
     header = f"{pet}'s vet claim {gid} — ready to send ({count} item{'s' if count > 1 else ''}, ${total:.2f})"
@@ -519,7 +522,13 @@ def notify_claim_states(send_fn=None) -> None:
         lead = group[0]
         suspicious = lead["flag"] and "possible additional invoice" in lead["flag"]
         if lead["status"] == "drafted":
-            markup = commands._action_buttons({"kind": "mark_sent", "claim_id": lead["id"]})
+            markup = commands._action_buttons(
+                {
+                    "kind": "mark_sent",
+                    "claim_id": lead["id"],
+                    "claim_ids": [c["id"] for c in group],
+                }
+            )
         elif lead["status"] == "matched" and suspicious:
             markup = commands._action_buttons(
                 {"kind": "unmatch", "claim_id": lead["id"]}

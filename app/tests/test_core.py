@@ -7292,12 +7292,13 @@ def test_a_failed_ack_never_costs_the_handler():
 
 def test_a_pending_condition_flow_claims_the_next_typed_message_and_then_releases():
     """4.3 / 12.2 — the whole reason this flow exists. What Justin types is
-    stored verbatim, with no model between his words and `condition_text`, which
-    is the field the hard rules forbid inferring.
+    kept verbatim, with no model between his words and `condition_text`, which
+    is the field the hard rules forbid inferring. It is saved on his Save tap,
+    not before (2026-12-23).
 
     Claims exactly once. A flow that kept claiming would swallow the rest of the
     conversation; one that never claimed would hand the condition to the agent."""
-    from openclaw import pending_flows
+    from openclaw import pending_flows, proposals
 
     _fresh_db()
     with db.get_connection() as conn:
@@ -7320,6 +7321,8 @@ def test_a_pending_condition_flow_claims_the_next_typed_message_and_then_release
 
     card = pending_flows.claim_text(7001, "kennel cough")
     assert card is not None and "kennel cough" in card["text"], card
+    assert _matched_row(cid)["condition_text"] is None, "saved before the Save tap"
+    assert proposals.commit(int(card["buttons"][0]["command"].split()[1]))["ok"]
     with db.get_connection() as conn:
         stored = conn.execute(
             "SELECT condition_text FROM vet_claims WHERE id = ?", (cid,)
@@ -7581,7 +7584,7 @@ def test_mark_reserves_two_words_and_treats_the_rest_as_a_condition():
 
     _fresh_db()
     with db.get_connection() as conn:
-        _insert_claim(conn, 1, "2026-06-01", status="drafted", draft_id="d-mark")
+        _insert_claim(conn, 1, "2026-06-01", status="matched")
         cid = conn.execute("SELECT id FROM vet_claims").fetchone()["id"]
 
     assert commands.RESERVED_MARK_WORDS == {"sent", "reviewed"}
@@ -7591,8 +7594,10 @@ def test_mark_reserves_two_words_and_treats_the_rest_as_a_condition():
             "SELECT status, condition_text FROM vet_claims WHERE id = ?", (cid,)
         ).fetchone()
     assert row["condition_text"] == "kennel cough", dict(row)
-    assert row["status"] == "drafted", dict(row)
+    assert row["status"] == "matched", dict(row)
 
+    with db.get_connection() as conn:
+        conn.execute("UPDATE vet_claims SET status = 'drafted', draft_id = 'd-mark'")
     commands.dispatch("mark", f"{cid} sent", config.TELEGRAM_USERNAME)
     with db.get_connection() as conn:
         row = conn.execute(
@@ -11038,6 +11043,8 @@ def test_pet_tap_asks_for_condition_with_new_option():
     assert "Type the condition" in out["text"], out
     reply = pending_flows.claim_text(commands.username_chat(config.TELEGRAM_USERNAME), "Arthritis")
     assert reply is not None, "the typed reply must be consumed by the condition flow"
+    save = reply["buttons"][0]["command"].split()
+    commands.dispatch(save[0], save[1], config.TELEGRAM_USERNAME)
     with db.get_connection() as conn:
         assert (
             conn.execute("SELECT condition_text FROM vet_claims WHERE id = ?", (cid,)).fetchone()[0]
@@ -11401,7 +11408,7 @@ def test_flow_not_sure_leaves_the_pet_open_without_asking_again():
 def test_flow_condition_choices_are_the_last_year_plus_a_typed_new_one():
     """Step 5: once the pet is known, offer the conditions claimed for that pet
     in the last 12 months, then New condition, which takes the next message
-    word for word."""
+    word for word and saves it on a Save tap."""
     from openclaw import commands, pending_flows
 
     _fresh_db()
@@ -11419,7 +11426,9 @@ def test_flow_condition_choices_are_the_last_year_plus_a_typed_new_one():
     )
     assert "Type the condition" in commands_dispatch("mark", str(cid))["text"]
     chat = commands.username_chat(config.TELEGRAM_USERNAME)
-    pending_flows.claim_text(chat, "Grass seed, left paw")
+    save = pending_flows.claim_text(chat, "Grass seed, left paw")["buttons"][0]["command"]
+    assert _matched_row(cid)["condition_text"] is None, "saved before the Save tap"
+    commands_dispatch(*save.split())
     assert _matched_row(cid)["condition_text"] == "Grass seed, left paw"
 
 
@@ -11466,6 +11475,133 @@ def test_flow_a_complete_claim_is_drafted_for_petcover_and_justin_sends_it():
     assert "ready to send" in text and buttons[0]["command"] == f"/mark {cid} sent", world.cards
     commands_dispatch("mark", f"{cid} sent")
     assert _matched_row(cid)["status"] == "sent"
+
+
+def test_a_chat_message_never_becomes_a_condition_on_its_own():
+    """2026-12-23, exactly as it happened on #31: New condition tapped, five
+    other claims answered, then "Send the emails" typed for the chat. It was
+    saved as the condition and drafted to Petcover for $1,235.50."""
+    from openclaw import commands, pending_flows
+
+    _fresh_db()
+    day, other_day = _flow_days(30, 20)
+    with db.get_connection() as conn:
+        aari = conn.execute("SELECT id FROM pets WHERE name = 'Aari'").fetchone()["id"]
+        conn.execute("UPDATE pets SET claim_process_defined = 1 WHERE id = ?", (aari,))
+        cid = _insert_matched_claim(
+            conn, "FLOW DENTAL", -1235.5, day, pet_id=aari, invoice_path="/data/invoices/x.pdf"
+        )
+        other = _insert_claim(conn, None, other_day, status="matched")
+    commands_dispatch("mark", str(cid))
+    commands_dispatch("pet", f"{other} Aari")
+    commands_dispatch("mark", f"{other} Arthritis")
+    chat = commands.username_chat(config.TELEGRAM_USERNAME)
+    card = pending_flows.claim_text(chat, "Send the emails")
+    row = _matched_row(cid)
+    assert row["condition_text"] is None and row["status"] == "matched", dict(row)
+    assert "“Send the emails”" in card["text"] and "Nothing is saved until" in card["text"], card
+    assert pending_flows.claim_text(chat, "Send the emails") is None, "sent again, the chat has it"
+    # A question is never offered as a condition, and does not end the wait.
+    commands_dispatch("mark", str(cid))
+    assert pending_flows.claim_text(chat, "did they reply?") is None
+    assert pending_flows.get(chat, pending_flows.CONDITION)["claim_id"] == cid
+    # Answering with a button ends it, so the next chat message is not asked about.
+    commands_dispatch("mark", f"{cid} Arthritis")
+    assert pending_flows.claim_text(chat, "Send the emails") is None
+
+
+def test_correcting_a_drafted_condition_replaces_the_gmail_draft():
+    """A draft holding the wrong condition must not stay sendable. Correcting it
+    deletes that draft and makes a new one for every claim it held. If the old
+    draft cannot be deleted, nothing changes and Justin is told."""
+    from openclaw import pipeline
+
+    _fresh_db()
+    d1, d2 = _flow_days(12, 10)
+    with db.get_connection() as conn:
+        aari = conn.execute("SELECT id FROM pets WHERE name = 'Aari'").fetchone()["id"]
+        conn.execute("UPDATE pets SET claim_process_defined = 1 WHERE id = ?", (aari,))
+        wrong, sibling = (
+            _insert_matched_claim(
+                conn, "FLOW SHIRE VET", -50.0, d, pet_id=aari, condition=c, invoice_path="/x.pdf"
+            )
+            for d, c in ((d1, "Send the emails"), (d2, "Arthritis"))
+        )
+        conn.execute(
+            "UPDATE vet_claims SET status = 'drafted', draft_id = 'old', "
+            "invoice_data = json_set(invoice_data, '$.services', 'Consult')"
+        )
+        conn.execute("UPDATE bank_transactions SET vet_flag = 1")
+    shown = []
+    pipeline.notify_claim_states(send_fn=lambda t, markup=None: shown.append((t, markup)))
+    text, buttons = shown[0]
+    assert "🩺 For: Send the emails" in text, "a wrong condition must be visible before sending"
+    assert f"/mark {wrong}" in [b["command"] for b in buttons], buttons
+
+    forms, deleted = [], []
+    names = ("discard_claim_draft", "fill_petcover_form", "create_claim_draft")
+    originals = [getattr(claim_forms, n) for n in names]
+
+    def gmail_down(message_id):
+        raise RuntimeError("Gmail API down")
+
+    claim_forms.discard_claim_draft = gmail_down
+    claim_forms.fill_petcover_form = lambda data, path: forms.append(data)
+    claim_forms.create_claim_draft = lambda **kw: "new"
+    try:
+        out = commands_dispatch("mark", f"{wrong} Dental disease")["text"]
+        row = _matched_row(wrong)
+        assert "not changed" in out and row["condition_text"] == "Send the emails", out
+        assert row["draft_id"] == "old" and row["status"] == "drafted" and not forms
+
+        claim_forms.discard_claim_draft = deleted.append
+        out = commands_dispatch("mark", f"{wrong} Dental disease")["text"]
+        commands_dispatch("mark", f"{wrong} Dental disease")  # a second tap rebuilds nothing
+    finally:
+        for name, original in zip(names, originals):
+            setattr(claim_forms, name, original)
+    assert deleted == ["old"] and len(forms) == 1, (deleted, forms)
+    assert [forms[0]["condition_1"], forms[0]["condition_2"]] == ["Dental disease", "Arthritis"]
+    assert "old condition is deleted" in out, out
+    for cid in (wrong, sibling):
+        row = _matched_row(cid)
+        assert (row["status"], row["draft_id"]) == ("drafted", "new"), dict(row)
+
+
+def test_an_old_draft_is_found_past_the_first_page_of_drafts():
+    """2026-12-23: the live mailbox filled the 500-draft page exactly, so an
+    older claim draft could be missed and left sendable."""
+    from types import SimpleNamespace
+
+    pages = {
+        None: {"drafts": [{"id": "d1", "message": {"id": "m1"}}], "nextPageToken": "p2"},
+        "p2": {"drafts": [{"id": "d2", "message": {"id": "m2"}}]},
+    }
+    deleted = []
+
+    class Drafts:
+        def list(self, userId, maxResults, pageToken=None):
+            return SimpleNamespace(execute=lambda: pages[pageToken])
+
+        def delete(self, userId, id):
+            return SimpleNamespace(execute=lambda: deleted.append(id))
+
+    original = claim_forms.gmail_client.build_service
+    claim_forms.gmail_client.build_service = lambda: SimpleNamespace(
+        users=lambda: SimpleNamespace(drafts=Drafts)
+    )
+    try:
+        claim_forms.discard_claim_draft("m2")
+        assert deleted == ["d2"]
+        try:
+            claim_forms.discard_claim_draft("gone")
+        except claim_forms.ClaimFillError:
+            pass
+        else:
+            raise AssertionError("a draft that was not found must be reported")
+    finally:
+        claim_forms.gmail_client.build_service = original
+    assert deleted == ["d2"]
 
 
 def test_golden_tests_have_not_changed():

@@ -357,6 +357,42 @@ def condition_card(claim_id: int) -> dict | None:
     return {"text": "\n".join(lines), "buttons": buttons}
 
 
+def _ask_new_condition(claim_id: int) -> dict:
+    """The prompt after New condition or Change condition. A claim that already
+    has one is shown it, with the pet's other conditions to pick from."""
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT pet_id, condition_text FROM vet_claims WHERE id = ?", (claim_id,)
+        ).fetchone()
+    if row is None or not row["condition_text"]:
+        return {"text": f"Type the condition for claim #{claim_id}:", "cards": []}
+    choices = _action_buttons(
+        {"kind": "set_condition", "claim_id": claim_id, "pet_id": row["pet_id"]}
+    )[:-1]
+    return {
+        "text": "",
+        "cards": [
+            {
+                "text": f"What condition is claim #{claim_id} for? It now says "
+                f"“{row['condition_text']}”.\nTap one, or type it as your next message.",
+                "buttons": [
+                    b
+                    for b in choices
+                    if b["command"] != f"/mark {claim_id} {row['condition_text']}"
+                ],
+            }
+        ],
+    }
+
+
+def _stop_waiting_for_condition(chat_id, claim_id: int) -> None:
+    from . import pending_flows
+
+    flow = pending_flows.get(chat_id, pending_flows.CONDITION)
+    if flow and flow["claim_id"] == claim_id:
+        pending_flows.clear(chat_id, pending_flows.CONDITION)
+
+
 def same_vet_pet_cards(claims: list[tuple[int, str]]) -> list[dict]:
     """One card per vet with two or more claims waiting for a pet, so five
     visits for the same dog are one tap, not five. `claims` is (id, merchant).
@@ -617,7 +653,13 @@ def _action_buttons(action: dict) -> list[dict]:
     """
     kind, claim_id = action["kind"], action["claim_id"]
     if kind == "mark_sent":
-        return [_command_button("✅ Mark sent", f"/mark {claim_id} sent")]
+        ids = action.get("claim_ids") or [claim_id]
+        return [_command_button("✅ Mark sent", f"/mark {claim_id} sent")] + [
+            _command_button(
+                "✏️ Change condition" if len(ids) == 1 else f"✏️ Change #{i} condition", f"/mark {i}"
+            )
+            for i in ids
+        ]
     if kind == "assign_pet":
         buttons = [
             _command_button(f"🐾 {name}", f"/pet {claim_id} {name}") for name in db.list_pet_names()
@@ -876,15 +918,16 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
             return {"text": f"/{name} needs a claim id. Example: /{name} 7", "cards": []}
         if name == "mark":
             if not rest:
-                # "✏️ New condition": the next typed message is the condition,
-                # stored verbatim by pending_flows -- no model in between.
+                # "✏️ New condition": the next typed message comes back on a
+                # Save card, word for word -- no model in between.
                 from . import pending_flows
 
                 pending_flows.start_condition(username_chat(username), claim_id)
-                return {"text": f"Type the condition for claim #{claim_id}:", "cards": []}
+                return _ask_new_condition(claim_id)
             result = handle_mark(username, claim_id, rest)
             if result.get("ok") and rest.lower() not in RESERVED_MARK_WORDS:
                 proposals.supersede("set_condition", claim_id)
+                _stop_waiting_for_condition(username_chat(username), claim_id)
             return {"text": result["message"], "cards": []}
         if name == "resolve":
             return {"text": handle_resolved(username, claim_id)["message"], "cards": []}

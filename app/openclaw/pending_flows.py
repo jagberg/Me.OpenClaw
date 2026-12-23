@@ -45,8 +45,7 @@ CONDITION = "condition"
 SPLIT = "split"
 KINDS = (CONDITION, SPLIT)
 
-# A tap on New condition owns the NEXT message, not one typed tomorrow: past
-# this, an unrelated question would be filed as a medical condition.
+# A tap on New condition owns the NEXT message, not one typed tomorrow.
 FLOW_TTL = timedelta(minutes=30)
 
 # The cards that ask for a condition (commands._action_card_text, condition_card,
@@ -169,27 +168,34 @@ def await_typed_item(chat_id) -> dict:
     return {"prompt": "Reply with the condition for this item:", "force_reply": True}
 
 
-def _reply_to_condition_card(text: str, reply_to: str) -> dict | None:
-    """Justin replied to a card that asks for a condition, without tapping New
-    condition first. His words go on a Save button, verbatim. On 2026-12-22 the
-    same reply ("This is a new condition") reached the model, which proposed
-    "Dental disease and extractions". A question still goes to the agent."""
-    ids = set(re.findall(r"#(\d+)", reply_to or ""))
-    if not _ASKS_CONDITION.search(reply_to or "") or len(ids) != 1 or text.endswith("?"):
-        return None
+def _save_card(claim_id: int, text: str) -> dict:
+    """The only way typed words become a condition: shown back word for word,
+    behind a Save tap. On 2026-12-22 "Send the emails", typed for the chat after
+    a New condition tap, was saved straight to a $1,235.50 claim and drafted to
+    Petcover."""
     from . import proposals
 
-    claim_id = int(ids.pop())
     pid = proposals.record(
         "set_condition", label=f"#{claim_id} condition: {text}", claim_id=claim_id, arg=text
     )
     return {
-        "text": f"Save this as the condition for claim #{claim_id}?\n“{text}”",
+        "text": f"Save this as the condition for claim #{claim_id}?\n“{text}”\n\n"
+        "Nothing is saved until you tap Save. Meant it for the chat? Send it again.",
         "buttons": [
             {"label": "✅ Save", "command": f"/confirm {pid}"},
             {"label": "✏️ Type a different one", "command": f"/mark {claim_id}"},
         ],
     }
+
+
+def _reply_to_condition_card(text: str, reply_to: str) -> dict | None:
+    """Justin replied to a card that asks for a condition, without tapping New
+    condition first. On 2026-12-22 such a reply ("This is a new condition")
+    reached the model, which proposed "Dental disease and extractions"."""
+    ids = set(re.findall(r"#(\d+)", reply_to or ""))
+    if not _ASKS_CONDITION.search(reply_to or "") or len(ids) != 1:
+        return None
+    return _save_card(int(ids.pop()), text)
 
 
 def claim_text(chat_id, text: str, reply_to: str | None = None) -> dict | None:
@@ -214,18 +220,17 @@ def claim_text(chat_id, text: str, reply_to: str | None = None) -> dict | None:
         )
         return record_item(chat_id, text)
 
+    if text.endswith("?"):
+        return None  # a question is for the agent; a pending flow keeps waiting
+
     flow = get(chat_id, CONDITION)
     if flow is not None:
         clear(chat_id, CONDITION)
-        # Stored verbatim. No model between his words and `condition_text` —
-        # the field the hard rules forbid inferring.
-        result = claim_forms.set_condition_text(flow["claim_id"], text)
+        # No model between his words and `condition_text`, and no save either:
+        # the next message is only probably the condition.
         logger.info(
-            "pending flow: condition consumed a typed reply for claim #%s", flow["claim_id"]
+            "pending flow: asking to save a typed condition for claim #%s", flow["claim_id"]
         )
-        from . import proposals
-
-        proposals.supersede("set_condition", flow["claim_id"])
-        return {"text": result["message"]}
+        return _save_card(flow["claim_id"], text)
 
     return _reply_to_condition_card(text, reply_to) if reply_to else None

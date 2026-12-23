@@ -129,8 +129,16 @@ When a claim is blocked needing a condition, the notification SHALL show the inv
 - **THEN** that condition is applied and the claim proceeds through the fill/draft flow
 
 #### Scenario: New condition typed
-- **WHEN** Justin taps "New condition" and replies with text
-- **THEN** the replied text becomes the claim's condition
+- **WHEN** Justin taps "New condition" and then types a message
+- **THEN** the text is shown back word for word with a Save button, and becomes the claim's condition only when he taps Save
+
+#### Scenario: The next message was meant for the chat
+- **WHEN** Justin taps "New condition", then types something that is not a condition and does not tap Save
+- **THEN** no condition is stored and no draft is made, and sending the message again reaches the chat agent
+
+#### Scenario: A drafted claim has the wrong condition
+- **WHEN** Justin gives a different condition for a claim that is already drafted
+- **THEN** its Gmail draft is deleted and a new one is made for every claim it held; if the old draft cannot be deleted, nothing changes and the reply says so
 
 ### Requirement: "Not sure" is an accepted answer to the pet question
 When a matched claim has no pet, the question SHALL offer a "Not sure, leave it" button beside the pets. Choosing it SHALL leave the claim unassigned and undrafted, SHALL stop the notification and the daily nudge from asking again, and SHALL keep the claim in `/actions` where a pet can still be assigned. The daily nudge SHALL include it again within 60 days of the one-year claim limit.
