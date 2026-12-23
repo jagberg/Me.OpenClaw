@@ -26,6 +26,7 @@ from . import (
     reminders,
     status_labels,
     telegram_bot,
+    vet_chase,
     vet_detection,
 )
 from .scheduler import scheduler
@@ -1187,6 +1188,10 @@ def run_once() -> None:
     poll_petcover_status()
     notify_claim_states()
     notify_split_proposals()
+    try:
+        vet_chase.notify_new_replies()
+    except Exception as exc:  # noqa: BLE001 — logged and retried; the rest of the tick is done
+        logger.error("vet reply check failed, retrying next tick: %s", exc, exc_info=True)
 
 
 def start() -> None:

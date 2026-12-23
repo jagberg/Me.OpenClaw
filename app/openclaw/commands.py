@@ -179,7 +179,9 @@ def handle_unmatch(username: str | None, claim_id: int) -> dict:
 def handle_invoice_request_sent(username: str | None, claim_id: int) -> dict:
     if not is_authorized(username):
         return {"ok": False, "message": "Not authorized."}
-    return claim_status.mark_invoice_request_sent(claim_id)
+    from . import vet_chase
+
+    return vet_chase.mark_requested(claim_id)
 
 
 def handle_dismiss(username: str | None, claim_id: int) -> dict:
@@ -262,6 +264,7 @@ _ACTION_EMOJI = {
     "mark_sent": "📤",
     "invoice_request_sent": "📧",
     "request_invoice": "📭",
+    "chase_vet": "🔎",
     "assign_pet": "🐾",
     "set_condition": "⚠️",
     "dismiss_mismatch": "🔍",
@@ -758,6 +761,8 @@ def _action_buttons(action: dict) -> list[dict]:
         return [_command_button("❌ Wrong invoice", f"/unmatch {claim_id}")]
     if kind == "invoice_request_sent":
         return [_command_button("📧 I've sent it", f"/invreq {claim_id}")]
+    if kind == "chase_vet":
+        return [_command_button("🔎 Follow up", f"/chase {claim_id}")]
     if kind == "request_invoice":
         return request_buttons([claim_id])
     if kind == "dismiss_mismatch":
@@ -935,6 +940,14 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
         if not ids:
             return {"text": "Usage: /request <claim id>[,<claim id>...]", "cards": []}
         return {"text": "\n".join(pipeline.request_invoices(ids)), "cards": []}
+    if name == "chase":
+        from . import vet_chase
+
+        if claim_id is None:
+            return {"text": "/chase needs a claim id. Example: /chase 26", "cards": []}
+        if rest.lower() == "send":
+            return {"text": vet_chase.chase(claim_id), "cards": []}
+        return {"text": "", "cards": [vet_chase.card(claim_id)]}
     if name == "submit":
         # `/submit <claim id> <message id of the draft the card showed>`: only
         # ever a button. Typed without the second half it sends nothing.

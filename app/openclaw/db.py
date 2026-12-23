@@ -288,6 +288,13 @@ CREATE TABLE IF NOT EXISTS clarification_batch_claims (
     added_at TEXT NOT NULL,
     PRIMARY KEY (batch_id, claim_id)
 );
+
+-- Vet emails Justin has already been told about (ADR-0035). Its own table
+-- because `processed_emails` is marked by the task poller before the pipeline runs.
+CREATE TABLE IF NOT EXISTS vet_reply_alerts (
+    message_id TEXT PRIMARY KEY,
+    notified_at TEXT NOT NULL
+);
 """
 
 # vet_claims columns added after the table's initial release — CREATE TABLE IF

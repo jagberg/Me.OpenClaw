@@ -162,5 +162,9 @@
   "test_correcting_a_drafted_condition_replaces_the_gmail_draft": {
     "rule": "Correcting a drafted claim's condition replaces its Gmail draft; a wrong draft never stays sendable",
     "sha256": "497d5511d3d9aabe"
+  },
+  "test_chasing_a_vet_goes_by_what_gmail_really_sent": {
+    "rule": "What a vet was asked comes from sent mail; a chase goes only on a tap; each vet reply is shown once (ADR-0035)",
+    "sha256": "188983085dd0ab0a"
   }
 }

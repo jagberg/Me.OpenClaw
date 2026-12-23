@@ -6556,6 +6556,7 @@ EXPECTED_MCP_TOOL_NAMES = (
     "submissions_awaiting_reply",
     "list_tasks",
     "reconcile_sent_invoice_requests",
+    "vet_conversation",
     "rematch_claims",
     "poll_petcover_now",
     "propose_mark_sent",
@@ -6680,11 +6681,15 @@ def test_mcp_inventory_is_enumerated_and_within_its_token_budget():
     # right at the prior ceiling as design.md's risk note expected — 18 tools /
     # 6,633 chars measured, still under the 18/6,900 ceiling with no raise
     # needed.
-    assert len(mcp_server.TOOLS) <= 18, (
+    #
+    # Raised 2026-12-23 (ADR-0035): vet_conversation, so Justin can ask what a
+    # vet said. 19 tools / about 7,000 chars measured, roughly 100 tokens more
+    # per turn.
+    assert len(mcp_server.TOOLS) <= 19, (
         f"{len(mcp_server.TOOLS)} tools — re-measure the turn before raising this"
     )
     schema_chars = len(_json.dumps(mcp_server.TOOLS))
-    assert schema_chars <= 6900, f"tool schemas are {schema_chars} chars; they ship on every turn"
+    assert schema_chars <= 7100, f"tool schemas are {schema_chars} chars; they ship on every turn"
     for tool in mcp_server.TOOLS:
         assert tool["name"] and tool["description"] and "inputSchema" in tool, tool
 
@@ -6725,6 +6730,7 @@ def test_mcp_speaks_enough_of_the_protocol_to_be_probed():
         "submissions_awaiting_reply",
         "list_tasks",
         "reconcile_sent_invoice_requests",
+        "vet_conversation",
         "rematch_claims",
         "poll_petcover_now",
         "propose_mark_sent",
@@ -11654,6 +11660,107 @@ def test_a_petcover_email_goes_only_exactly_as_the_card_showed_it():
         box.fail_send = None
         commands_dispatch("submit", current)
         assert len(box.sent) == 1 and _matched_row(cid)["status"] == "sent"
+
+
+def test_chasing_a_vet_goes_by_what_gmail_really_sent():
+    """2026-12-23, claim #26: "I've sent it" was tapped while the request was
+    still a Gmail draft, so it read as requested for four months. What was asked
+    comes from sent mail, a chase goes only on a tap and only once a day, and a
+    vet's reply without the invoice is shown to Justin once."""
+    from types import SimpleNamespace
+
+    from openclaw import agent, vet_chase
+
+    _fresh_db()
+    day = _flow_days(60)[0]
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM vet_reply_alerts")
+        cid = _insert_pending_claim(conn, "CHASE VET", -307.18, day)
+        conn.execute("INSERT OR REPLACE INTO vet_contacts VALUES ('CHASE VET', 'desk@vet.example')")
+        conn.execute("UPDATE vet_claims SET draft_id = 'm-draft' WHERE id = ?", (cid,))
+        conn.execute("UPDATE bank_transactions SET vet_flag = 1")
+    box, sent = {}, []
+
+    def put(mid, text, label, days_ago, sender="desk@vet.example"):
+        at = datetime.now(timezone.utc) - timedelta(days=days_ago)
+        data = base64.urlsafe_b64encode(text.encode()).decode()
+        box[mid] = {
+            "id": mid,
+            "labelIds": [label],
+            "internalDate": str(int(at.timestamp() * 1000)),
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [{"name": "From", "value": f"Someone <{sender}>"}],
+                "body": {"data": data},
+            },
+        }
+
+    def send(userId, body):
+        def go():
+            raw = base64.urlsafe_b64decode(body["raw"]).decode()
+            sent.append(raw)
+            put(f"m-sent-{len(sent)}", raw, "SENT", 0, "me@home.example")
+            return {"id": f"m-sent-{len(sent)}"}
+
+        return SimpleNamespace(execute=go)
+
+    messages = SimpleNamespace(
+        list=lambda userId, q, maxResults: SimpleNamespace(
+            execute=lambda: {"messages": [{"id": i} for i in box]}
+        ),
+        get=lambda userId, id, format: SimpleNamespace(execute=lambda: box[id]),
+        send=send,
+    )
+    service = SimpleNamespace(users=lambda: SimpleNamespace(messages=lambda: messages))
+    put("m-draft", "The amount was for $307.18.", "DRAFT", 50)
+    put("m-other", "The amount was for $1,307.18.", "SENT", 45, "me@home.example")
+    original = invoice_matching.gmail_client.build_service
+    invoice_matching.gmail_client.build_service = lambda: service
+    try:
+        out = commands_dispatch("invreq", str(cid))["text"]
+        assert "still in your Gmail drafts" in out, out
+        assert _matched_row(cid)["invoice_request_sent_at"] is None
+
+        action = next(a for a in claim_status.pending_actions() if a["claim_id"] == cid)
+        assert action["kind"] == "chase_vet", action
+        card = commands_dispatch("chase", str(cid))["cards"][0]
+        assert "Never asked" in card["text"] and "$307.18" in card["text"], card
+        assert sent == [], "looking is not sending"
+        assert "NONE" in agent._build_impls([])["vet_conversation"](cid)
+
+        tap = card["buttons"][0]["command"]
+        assert tap == f"/chase {cid} send"
+        commands_dispatch("chase", f"{cid} send")
+        assert len(sent) == 1 and "desk@vet.example" in sent[0], sent
+        again = commands_dispatch("chase", f"{cid} send")["text"]
+        assert len(sent) == 1 and "Nothing was sent" in again, again
+
+        # Eight days on, the vet has answered without the invoice.
+        put("m-sent-1", sent[0], "SENT", 8, "me@home.example")
+        # Neither of these is the vet answering.
+        put("m-insurer", "Please send us the notes.", "INBOX", 2, "info@insurer.example")
+        put("m-draft-2", "Hello?", "DRAFT", 0)
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE vet_claims SET invoice_request_sent_at = ? WHERE id = ?",
+                ((datetime.now(timezone.utc) - timedelta(days=8)).isoformat(), cid),
+            )
+        put("m-reply", "We can't find that visit. Which dog?\nFrom: Justin\nQUOTED", "INBOX", 1)
+        shown = []
+        assert vet_chase.notify_new_replies(lambda text, buttons: False) == 0
+        for _ in range(2):
+            vet_chase.notify_new_replies(lambda *a: shown.append(a))
+        assert len(shown) == 1, "an undelivered alert is retried, a delivered one never repeats"
+        assert "Which dog?" in shown[0][0] and f"#{cid}" in shown[0][0], shown
+        assert "Which dog?" in agent._build_impls([])["vet_conversation"](cid)
+
+        card = commands_dispatch("chase", str(cid))["cards"][0]
+        assert "Following up" in card["text"] and "Which dog?" in card["text"], card
+        assert "QUOTED" not in card["text"], card
+        commands_dispatch("chase", f"{cid} send")
+        assert len(sent) == 2 and "Following up" in sent[1], sent
+    finally:
+        invoice_matching.gmail_client.build_service = original
 
 
 def test_a_chat_message_never_becomes_a_condition_on_its_own():

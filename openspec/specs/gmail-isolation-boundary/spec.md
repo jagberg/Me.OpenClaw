@@ -20,6 +20,10 @@ emails, reached only by the Send button on the email's Telegram card. The requir
 construction in Python — are unaffected; only this rationale paragraph's
 absoluteness needed correcting.
 
+**Amendment (2026-12-23, ADR-0035).** The agent has one tool that returns mail:
+`vet_conversation(claim_id)`, one claim's conversation with its vet. The query is
+built in `vet_chase` from the claim; the agent supplies only the id.
+
 This capability covers the boundary as it stands with both runtimes running: the
 gateway holds no Gmail credential and no Gmail-scoped Google key, the agent holds
 no tool that could reach the credential store or a webmail origin, and every

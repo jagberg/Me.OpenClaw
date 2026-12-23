@@ -32,4 +32,5 @@ BUTTON_COMMANDS = (
     "item",
     "request",
     "submit",
+    "chase",
 )

@@ -85,6 +85,9 @@ const COMMANDS = [
   // Send a drafted Petcover email (ADR-0034). `/submit <claim> <draft>`: the
   // draft id is the one on the card, so an old card cannot send a newer email.
   { name: "submit", description: "Send the Petcover email on this card" },
+  // `/chase <claim>` shows where a vet request stands; `/chase <claim> send`
+  // is that card's button (ADR-0035).
+  { name: "chase", description: "Follow up a missing invoice with the vet" },
 ];
 
 async function callApp(route, body, correlationId) {

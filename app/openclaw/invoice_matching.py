@@ -166,6 +166,16 @@ INVOICE_REQUEST_BODY_MANY = (
     "Many thanks in advance,\n\n"
     "{owner}"
 )
+# Sent only from the chase card, after an earlier request got no invoice (ADR-0035).
+INVOICE_FOLLOW_UP_BODY = (
+    "Hi,\n\n"
+    "I'm following up on my email of {asked}. I still need the invoice for this visit for our "
+    "dog {pet} {surname}:\n\n"
+    "{visits}\n\n"
+    "Could you please send it through, or let me know if you can't find it?\n\n"
+    "Many thanks,\n\n"
+    "{owner}"
+)
 
 
 def _salvage_truncated(raw: str, start: int):
@@ -1153,12 +1163,10 @@ def _lookup_vet_email(merchant: str) -> str | None:
     return headers.get("From")
 
 
-def send_invoice_request(claims: list) -> str | None:
-    """Sends (ADR-0030: the one permitted send() call site — never any other
-    email type) ONE email asking a vet for the invoice of every claim given.
-    The caller groups by vet address: all `claims` must belong to one vet.
-    Returns None if no vet email is on file yet; raises on a Gmail API failure
-    so the caller can flag it visibly rather than silently no-op."""
+def invoice_request_text(claims: list, asked_before: datetime | None = None) -> tuple | None:
+    """(to, subject, body) of the email to one vet, or None when no address is on
+    file. `asked_before` makes it a follow-up to the request sent then. Separate
+    from the send so a card can show exactly what would go."""
     to = _lookup_vet_email(claims[0]["txn_merchant"])
     if not to:
         return None
@@ -1175,7 +1183,17 @@ def send_invoice_request(claims: list) -> str | None:
         for c in claims
     ]
     subject = INVOICE_REQUEST_SUBJECT
-    if len(claims) == 1:
+    if asked_before:
+        subject = f"Following up: {subject}"
+        lines = "\n".join(f"- {day}, {amount}" for day, amount in visits)
+        body = INVOICE_FOLLOW_UP_BODY.format(
+            asked=f"{asked_before:%d-%b-%Y}",
+            pet=pet_name,
+            surname=surname,
+            visits=lines,
+            owner=owner,
+        )
+    elif len(claims) == 1:
         body = INVOICE_REQUEST_BODY.format(
             visit_date=visits[0][0], pet=pet_name, surname=surname, amount=visits[0][1], owner=owner
         )
@@ -1188,6 +1206,19 @@ def send_invoice_request(claims: list) -> str | None:
         body = INVOICE_REQUEST_BODY_MANY.format(
             pet=pet_name, surname=surname, visits="\n".join(lines), owner=owner
         )
+    return to, subject, body
+
+
+def send_invoice_request(claims: list, asked_before: datetime | None = None) -> str | None:
+    """Sends (ADR-0030: the one send() call site for mail to a vet) ONE email
+    asking a vet for the invoice of every claim given, or following up an earlier
+    request (`asked_before`, ADR-0035). The caller groups by vet address: all `claims` must belong to one vet.
+    Returns None if no vet email is on file yet; raises on a Gmail API failure
+    so the caller can flag it visibly rather than silently no-op."""
+    email = invoice_request_text(claims, asked_before)
+    if email is None:
+        return None
+    to, subject, body = email
     raw = base64.urlsafe_b64encode(
         f"To: {to}\r\nSubject: {subject}\r\n\r\n{body}".encode()
     ).decode()

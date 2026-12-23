@@ -148,6 +148,13 @@ TOOLS = [
         {},
     ),
     _tool(
+        "vet_conversation",
+        "Read the emails between Justin and one claim's VET since the visit: what was asked, "
+        "what they answered, attached PDF text. Use for 'did the vet reply about #N'.",
+        {"claim_id": {"type": "integer"}},
+        required=["claim_id"],
+    ),
+    _tool(
         "rematch_claims",
         "Re-run invoice matching now for claims still awaiting an invoice, "
         "optionally just one vet's or one claim. Use for 'go through the emails from <vet>'.",

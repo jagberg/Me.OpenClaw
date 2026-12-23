@@ -1844,6 +1844,7 @@ def visit_ledger() -> list:
                 "status": c["status"],
                 "reference": c["petcover_reference"],
                 "draft_id": c["draft_id"],
+                "invoice_request_sent_at": c["invoice_request_sent_at"],
                 "flag": c["flag"],
                 "claimable": claimable,
                 # A recorded $0.00 and an absent key are different answers and
@@ -1946,6 +1947,7 @@ ACTION_PRIORITY = (
     "mark_sent",
     "invoice_request_sent",
     "request_invoice",
+    "chase_vet",
     # pet before condition, matching the order process_claim actually blocks in
     # (claim_forms flags "pet not identified" before it looks at the condition)
     "assign_pet",
@@ -2027,6 +2029,7 @@ _ACTION_META = {
         YOU_WAITING_ON_THE_VET,
     ),
     "request_invoice": ("Email required", "no invoice means no claim", NOBODY_WAITING),
+    "chase_vet": ("Follow up with vet", "no invoice means no claim", YOU_WAITING_ON_THE_VET),
     "set_condition": ("Set condition", "the claim can't be drafted", NOBODY_WAITING),
     "assign_pet": ("Assign pet", "the claim can't be filled", NOBODY_WAITING),
     # Justin's own words on the old card: "It also said Petcover is waiting on me
@@ -2136,6 +2139,12 @@ def _action_kind_from_row(claim: dict) -> str | None:
         ("invoice_request_needs_ok", "invoice request send failed")
     ):
         return "request_invoice"
+    # Before the pet question: which pet can wait for the invoice, which says.
+    if claim["status"] == "pending_match" and flag in ("", "invoice_request_auto_sent"):
+        week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        asked = claim["invoice_request_sent_at"]
+        if asked < week_ago if asked else claim["draft_id"]:
+            return "chase_vet"
     if flag.endswith(_INSURER_UNDEFINED):
         return "blocked_insurer"
     # Checked before the general settlement-flag branch: once queued, the

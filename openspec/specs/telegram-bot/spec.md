@@ -220,6 +220,17 @@ The OAuth token can send (`gmail.compose`), so this is enforced by code and a go
 - **WHEN** Justin types a request to send the emails
 - **THEN** the agent sends nothing and points him to `/actions`
 
+### Requirement: Following up a missing invoice
+The system SHALL let Justin follow up a vet from Telegram. What the vet was asked SHALL be read from sent mail, never from the claim row. A follow-up SHALL be sent only on Justin's tap, after the card shows the exact email. A vet email that arrives while a requested invoice is still missing SHALL be shown to him once (ADR-0035).
+
+#### Scenario: The request was never sent
+- **WHEN** Justin marks a request sent, or opens the follow-up card, and Gmail has it only as a draft
+- **THEN** he is told the vet was not asked
+
+#### Scenario: The vet replies without the invoice
+- **WHEN** a vet replies and no invoice in the reply matches
+- **THEN** Justin gets one message with what they said and the claims still waiting
+
 ### Requirement: An edited message is handled, not dropped
 Telegram delivers an edit as an `edited_message` update, where `update.message` is `None`. The text handler SHALL read the effective message so an edit is processed as the message it is, and the message log SHALL record it with a truthful kind and summary rather than an empty `other` row.
 

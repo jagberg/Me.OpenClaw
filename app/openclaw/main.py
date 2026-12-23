@@ -257,7 +257,9 @@ def link_event(event_id: int, claim_id: int = Form(...)):
 
 @app.post("/claims/{claim_id}/invoice-request-sent")
 def mark_invoice_request_sent(claim_id: int):
-    claim_status.mark_invoice_request_sent(claim_id)
+    from . import vet_chase
+
+    vet_chase.mark_requested(claim_id)
     return RedirectResponse("/", status_code=303)
 
 
