@@ -30,7 +30,20 @@ set -e
 
 PLUGIN_DIR=/home/node/.openclaw/plugins/claims
 WORKSPACE=/home/node/.openclaw/workspace
-oc() { node /app/openclaw.mjs "$@"; }
+# Each call takes and releases ownership of the state volume, and sometimes the
+# next one starts before the release: "The state owner has no Gateway listener.
+# No local mutation was attempted." Its own advice is to wait and rerun. Without
+# this, two of three deploys on 2026-12-23 stopped here with Telegram down.
+# Only that error is retried; any other still fails the deploy at once.
+oc() {
+  for try in 1 2 3 4 5 6; do
+    rc=0
+    node /app/openclaw.mjs "$@" 2>/tmp/oc_err || rc=$?
+    cat /tmp/oc_err >&2
+    [ $rc -ne 0 ] && [ $try -lt 6 ] && grep -q "state owner has no Gateway listener" /tmp/oc_err || return $rc
+    sleep 5
+  done
+}
 
 # --- the plugin -------------------------------------------------------------
 # Copied, never bind mounted. A Windows bind mount lands as mode 777 and the
