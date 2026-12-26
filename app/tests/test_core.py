@@ -11748,6 +11748,28 @@ def test_a_pet_named_on_every_invoice_line_is_not_asked_about():
     assert pet_after(["Aari Ketamine"], claim_forms.PET_LEFT_FLAG)[0] is None
 
 
+def test_the_menu_is_short_and_every_entry_works_when_tapped():
+    """The menu had grown to 18 entries, most answering "needs a claim id"."""
+    import re
+
+    src = (Path(__file__).resolve().parent.parent / "gateway-plugin" / "index.js").read_text(
+        encoding="utf-8"
+    )
+    menu = re.findall(r'command: "(\w+)"', src.split("const MENU = [")[1].split("];")[0])
+    assert menu == ["actions", "history", "chase", "vetemail", "upload_tx"], menu
+    assert set(menu) <= set(re.findall(r'name: "(\w+)"', src)), "a menu entry nobody registers"
+
+    _fresh_db()
+    assert "Nobody to follow up" in commands_dispatch("chase", "")["cards"][0]["text"]
+    days = _flow_days(*range(50, 60))
+    with db.get_connection() as conn:
+        ids = [_insert_pending_claim(conn, f"VET {d}", -100.0, d) for d in days]
+    card = commands_dispatch("chase", "")["cards"][0]
+    picked = [b["command"] for b in card["buttons"]]
+    assert len(picked) == 8 and "Newest 8 of 10" in card["text"], card
+    assert set(picked) <= {f"/chase {i}" for i in ids}, picked
+
+
 def test_chasing_a_vet_goes_by_what_gmail_really_sent():
     """2026-12-23, claim #26: "I've sent it" was tapped while the request was
     still a Gmail draft, so it read as requested for four months. What was asked

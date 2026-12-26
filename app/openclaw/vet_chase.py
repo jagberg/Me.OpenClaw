@@ -26,6 +26,7 @@ SYDNEY = ZoneInfo("Australia/Sydney")
 # A vet needs time to answer, and a second tap must not send a second email.
 WAIT_BEFORE_CHASING_AGAIN = timedelta(hours=24)
 REPLY_WINDOW_DAYS = 14
+PICK_LIMIT = 8  # buttons on the bare /chase card
 # Gmail's and Outlook's ways of starting the quoted original.
 _QUOTED = re.compile(r"\n\s*(?:On .{5,120}wrote:|_{10,}|From: ).*", re.S)
 _lock = threading.Lock()
@@ -193,6 +194,32 @@ def chase(claim_id: int) -> str:
     if claim["draft_id"] and not asked:
         text += "\n🗑️ Delete the old unsent request from your Gmail drafts, so it can't go twice."
     return text
+
+
+def pick_card() -> dict:
+    """`/chase` with no id: the claims with no invoice yet, newest first."""
+    with db.get_connection() as conn:
+        waiting = conn.execute(
+            "SELECT vc.id, bt.merchant, bt.amount FROM vet_claims vc "
+            "JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+            "WHERE vc.status = 'pending_match' ORDER BY bt.date DESC, vc.id DESC"
+        ).fetchall()
+    if not waiting:
+        return {"text": "🔎 Every claim has its invoice. Nobody to follow up.", "buttons": []}
+    shown = waiting[:PICK_LIMIT]
+    text = "🔎 Which missing invoice do you want to follow up?"
+    if len(waiting) > len(shown):
+        text += f"\nNewest {len(shown)} of {len(waiting)}. For another: /chase <claim id>"
+    return {
+        "text": text,
+        "buttons": [
+            {
+                "label": f"#{r['id']} {claim_card._vet_name(r['merchant'])} ${abs(r['amount']):.2f}",
+                "command": f"/chase {r['id']}",
+            }
+            for r in shown
+        ],
+    }
 
 
 def new_reply_cards() -> list[tuple[str, dict]]:

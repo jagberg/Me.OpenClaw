@@ -124,13 +124,25 @@ function correlationId(name, ctx) {
   return `tg-${name}-${anchor}`;
 }
 
+// Only commands that do something when tapped from the menu, which sends the bare
+// name. The rest need an id, so their card's button supplies it; all of them stay
+// registered and typable. Telegram has no menu sections: the order and the emoji
+// are the grouping (Justin, 2026-12-23; replaces the A to Z list of all 18).
+const MENU = [
+  { command: "actions", description: "📋 Claims: what needs you now" },
+  { command: "history", description: "📋 Claims: the last 12 months" },
+  { command: "chase", description: "🩺 Vets: follow up a missing invoice" },
+  { command: "vetemail", description: "🩺 Vets: save an email, /vetemail <claim id> <email>" },
+  { command: "upload_tx", description: "🏦 Bank: import the CSV you just sent" },
+];
+
 /**
  * Claim Telegram's per-chat command menu (13.1c).
  *
  * The gateway writes only the `default` and `all_group_chats` scopes, and
  * Telegram resolves a private chat's menu most-specific-first: chat →
  * all_private_chats → default. So this scope is unclaimed, and writing it gives
- * Justin a five-command menu without overwriting, racing or deleting anything
+ * Justin a short menu without overwriting, racing or deleting anything
  * the gateway owns. Every other command stays callable — visibility and
  * callability are decoupled.
  *
@@ -142,15 +154,12 @@ async function claimCommandMenu(logger) {
   if (!BOT_TOKEN || !CHAT_ID) {
     logger?.warn?.(
       "claims: not claiming the chat command menu — CLAIMS_TELEGRAM_CHAT_ID or TELEGRAM_BOT_TOKEN unset. " +
-        "Justin's menu will show the gateway's ~47 commands instead of the app's five.",
+        "Justin's menu will show the gateway's ~47 commands instead of the app's own.",
     );
     return;
   }
   const body = {
-    // Alphabetical (Justin, 2026-12-21): a menu in registration order reads as random.
-    commands: [...COMMANDS, ...TYPED_COMMANDS, ...MENU_ONLY_COMMANDS]
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((c) => ({ command: c.name, description: c.description })),
+    commands: MENU,
     scope: { type: "chat", chat_id: Number(CHAT_ID) },
   };
   // The try/catch is load-bearing, not defensive habit. This runs fire-and-forget

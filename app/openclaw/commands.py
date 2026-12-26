@@ -943,8 +943,8 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
     if name == "chase":
         from . import vet_chase
 
-        if claim_id is None:
-            return {"text": "/chase needs a claim id. Example: /chase 26", "cards": []}
+        if claim_id is None:  # tapped in the menu, which sends the bare name
+            return {"text": "", "cards": [vet_chase.pick_card()]}
         if rest.lower() == "send":
             return {"text": vet_chase.chase(claim_id), "cards": []}
         return {"text": "", "cards": [vet_chase.card(claim_id)]}

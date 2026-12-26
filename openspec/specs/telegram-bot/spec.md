@@ -220,6 +220,13 @@ The OAuth token can send (`gmail.compose`), so this is enforced by code and a go
 - **WHEN** Justin types a request to send the emails
 - **THEN** the agent sends nothing and points him to `/actions`
 
+### Requirement: The command menu lists only what works from the menu
+Telegram's menu sends a command with no arguments, so it SHALL list only commands that are useful bare or that Justin has to type, ordered by group: claims (`/actions`, `/history`), vets (`/chase`, `/vetemail`), bank (`/upload_tx`). Every other command SHALL stay registered, because card buttons use them.
+
+#### Scenario: Follow-up tapped in the menu
+- **WHEN** Justin sends `/chase` with no claim id
+- **THEN** he gets one button per claim still missing its invoice, and nothing is sent to a vet
+
 ### Requirement: Following up a missing invoice
 The system SHALL let Justin follow up a vet from Telegram. What the vet was asked SHALL be read from sent mail, never from the claim row. A follow-up SHALL be sent only on Justin's tap, after the card shows the exact email. A vet email that arrives while a requested invoice is still missing SHALL be shown to him once (ADR-0035).
 
