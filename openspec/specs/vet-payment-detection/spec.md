@@ -39,6 +39,10 @@ Attribution now happens three ways, not one: the dashboard picker, a Telegram ta
 - **WHEN** the matched invoice prints a patient name matching a known pet (including the nickname table)
 - **THEN** the pet is assigned from that document
 
+#### Scenario: Pet named on the invoice lines
+- **WHEN** the matched invoice has no patient field, but every line names the same one known pet
+- **THEN** that pet is assigned; if any line names no pet or another pet, or Justin already answered "Not sure", nothing is assigned
+
 #### Scenario: Attribution determines the insurer path
 - **WHEN** a transaction is assigned to Aari
 - **THEN** the Petcover claim-form-automation path applies

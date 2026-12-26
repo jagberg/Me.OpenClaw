@@ -1170,6 +1170,15 @@ def process_claim(claim_id: int, continuation: bool | None = True) -> None:
             "SELECT * FROM bank_transactions WHERE id = ?", (claim["transaction_id"],)
         ).fetchone()
 
+    if pet is None and claim["invoice_data"] and claim["flag"] != PET_LEFT_FLAG:
+        from . import invoice_matching  # it imports this module too
+
+        printed = invoice_matching.pet_on_every_line(json.loads(claim["invoice_data"]))
+        if printed:
+            assign_pet(claim_id, printed)
+            process_claim(claim_id, continuation)
+            return
+
     if pet is None:
         # awaiting pet attribution — flag it so the claim is visible (Telegram
         # sends the pet keyboard for matched claims with no pet) instead of

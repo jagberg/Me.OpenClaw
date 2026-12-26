@@ -11716,6 +11716,38 @@ def test_a_vet_reply_is_found_by_its_address_not_the_banks_name():
     assert [tuple(r) for r in rows] == [("Aari", 55.74), ("Echo", 249.0)], [tuple(r) for r in rows]
 
 
+def test_a_pet_named_on_every_invoice_line_is_not_asked_about():
+    """2026-12-23, #26 and #43: one email carried an invoice per dog, each line
+    printed the dog's name, and the card still asked which pet it was for."""
+    _fresh_db()
+    day = _flow_days(60)[0]
+
+    def pet_after(lines, flag=None):
+        with db.get_connection() as conn:
+            cid = _insert_pending_claim(conn, f"VET {lines} {flag}", -100.0, day)
+            invoice = {"date": day, "amount": 100.0, "items": [{"description": d} for d in lines]}
+            conn.execute(
+                "UPDATE vet_claims SET status = 'matched', pet_id = NULL, invoice_data = ?, "
+                "flag = ? WHERE id = ?",
+                (json.dumps(invoice), flag, cid),
+            )
+        claim_forms.process_claim(cid)
+        with db.get_connection() as conn:
+            return conn.execute(
+                "SELECT p.name, vc.flag FROM vet_claims vc LEFT JOIN pets p ON p.id = vc.pet_id "
+                "WHERE vc.id = ?",
+                (cid,),
+            ).fetchone()
+
+    name, flag = pet_after(["Aari Ketamine", "AARI Consultation"])
+    assert name == "Aari" and "condition" in flag, (name, flag)
+    assert pet_after(["Echo Neospora Antibody"])[0] == "Echo"
+    for lines in (["Aari Ketamine", "Echo Consultation"], ["Aari Ketamine", "Consultation"], []):
+        name, flag = pet_after(lines)
+        assert name is None and flag.startswith("pet not identified"), (lines, name, flag)
+    assert pet_after(["Aari Ketamine"], claim_forms.PET_LEFT_FLAG)[0] is None
+
+
 def test_chasing_a_vet_goes_by_what_gmail_really_sent():
     """2026-12-23, claim #26: "I've sent it" was tapped while the request was
     still a Gmail draft, so it read as requested for four months. What was asked

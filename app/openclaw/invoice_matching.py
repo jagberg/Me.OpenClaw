@@ -440,6 +440,15 @@ def _single_pet_in_text(text: str) -> int | None:
     return named[0]["id"] if len(named) == 1 else None
 
 
+def pet_on_every_line(invoice: dict) -> int | None:
+    """The pet a clinic prints on each line ("Echo Vetnostics Neospora Antibody").
+    Every line must name the same one: an unnamed line could be the other dog's."""
+    pets = {
+        _single_pet_in_text(item.get("description") or "") for item in invoice.get("items") or []
+    }
+    return pets.pop() if len(pets) == 1 else None
+
+
 def _pet_id_by_name(patient: str | None) -> int | None:
     """Pet id when the extracted patient field IS a known pet's name."""
     if not patient:
