@@ -64,6 +64,21 @@ the same rule as "never guess a required claim field" (root `CLAUDE.md`) applied
 - **WHEN** a letter cites `DC1-27-5628` Sr 5, states `Total amount claimed: $446.50`, and exactly one claim awaiting a serial has a claimable subtotal of $446.50
 - **THEN** that claim receives Sr 5, even when an older-transaction claim in the same submission is still unserialized
 
+A serial placed without a stated amount is a guess, and SHALL give way to evidence: when a later letter
+citing that serial states an amount the holder is not worth, and exactly one other claim awaiting
+Petcover for the same pet is worth it, the system SHALL detach the guess (`reference_detached`) and
+attach the letter to that claim. A letter stating an amount but no readable serial SHALL reach the one
+claim worth it, or a single submission sent as a batch, and otherwise be recorded unlinked. It SHALL
+NOT be recorded on every open claim of the thread.
+
+Live evidence, 2026-12-24: three approvals printed `Treatment number : 9`, with a space before the
+colon that the parser did not accept. Each was recorded on all five open claims of `DC1-27-5628`, and
+every card quoted the last one's $400.74 and $260.48.
+
+#### Scenario: An approval contradicts a guessed serial
+- **WHEN** an acknowledgement placed Sr 9 on a $55.74 claim by ordering, and the Sr 9 approval states `$171.79`, the worth of exactly one other claim awaiting Petcover
+- **THEN** Sr 9 moves to the $171.79 claim, the approval is recorded there only, and the first claim holds no reference
+
 #### Scenario: The stated amount matches nothing we hold
 - **WHEN** an under-excess letter cites `DC1-27-5628` Sr 4 and states `Amount claimed:$55.74`, and no claim awaiting a serial is worth $55.74
 - **THEN** no claim receives Sr 4, no claim's status changes, and the event is recorded unlinked with a flag naming $55.74 and the candidate claim ids

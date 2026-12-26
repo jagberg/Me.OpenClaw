@@ -52,6 +52,14 @@ A Petcover reference identifies a Condition Thread — one (pet, condition) pair
 - **WHEN** an un-referenced acknowledgement prints pet "Ari" and condition "Arthritis", and exactly one awaiting submission holds claims with condition text "Arthritis"
 - **THEN** the reference and Sr are learned onto the matching submission's claims
 
+#### Scenario: Several submissions share the printed condition
+- **WHEN** an acknowledgement prints "Arthritis", two arthritis submissions are awaiting, and a dental submission was sent after both
+- **THEN** the most recently sent arthritis submission is chosen, never the dental one
+
+#### Scenario: Petcover shortens the condition
+- **WHEN** an acknowledgement prints "Dental extraction" and one awaiting claim's condition is "Dental disease and extraction"
+- **THEN** it is matched to that claim, because our text contains every word printed
+
 #### Scenario: Condition decides nothing — recency fallback
 - **WHEN** an acknowledgement's printed condition matches no awaiting claim's condition text (Petcover re-conditioned the document)
 - **THEN** the reply is attributed to the most recently sent awaiting submission for that pet, and the claim's own condition text is left unchanged

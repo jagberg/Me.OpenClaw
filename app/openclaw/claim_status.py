@@ -342,8 +342,9 @@ def extract_sr(text: str, reference: str | None) -> int | None:
     if match:
         return int(match.group(1))
     # "Serial Number: 2" is a third labeled form beside "Treatment number: N",
-    # live 2026-07-19 on a letter whose reference is subject-only.
-    match = re.search(r"(?:Treatment number|Serial Number):?\s*0*(\d+)", text, re.IGNORECASE)
+    # live 2026-07-19 on a letter whose reference is subject-only. The space before
+    # the colon is live too ("Treatment number : 9", 2026-12-24).
+    match = re.search(r"(?:Treatment number|Serial Number)\s*:?\s*0*(\d+)", text, re.IGNORECASE)
     return int(match.group(1)) if match else None
 
 
@@ -643,17 +644,31 @@ def correlate_ack(text: str) -> list:
         submissions.setdefault(_submission_key(c), []).append(c)
 
     lowered = text.lower()
+    # Petcover shortens a condition: "Dental extraction" for our "Dental disease and
+    # extraction" (2026-12-23), so their printed words count when ours contain them all.
+    printed = re.search(r"^\s*condition\s*:\s*(.+)$", lowered, re.MULTILINE)
+    words = set(re.findall(r"[a-z]{3,}", printed.group(1))) if printed else set()
+
+    def names_condition(condition: str | None) -> bool:
+        ours = (condition or "").lower()
+        return bool(ours) and (
+            ours in lowered or bool(words) and words <= set(re.findall(r"[a-z]{3,}", ours))
+        )
+
     by_condition = [
         claims
         for claims in submissions.values()
-        if any(c["condition_text"] and c["condition_text"].lower() in lowered for c in claims)
+        if any(names_condition(c["condition_text"]) for c in claims)
     ]
-    if len(by_condition) == 1:
-        return by_condition[0]
     # recency fallback: the submission whose most recent claim update is latest
     # (proxy for most-recently-sent). Attaching learns the reference, so the
     # submission leaves the pool — two same-day acks land on distinct submissions.
-    return max(submissions.values(), key=lambda claims: max(c["updated_at"] for c in claims))
+    # A letter naming a condition never lands on a claim for another one while a
+    # claim for that condition is waiting.
+    return max(
+        by_condition or submissions.values(),
+        key=lambda claims: max(c["updated_at"] for c in claims),
+    )
 
 
 def stated_claim_amount(text: str) -> float | None:
@@ -667,6 +682,53 @@ def stated_claim_amount(text: str) -> float | None:
     if figures.get("claimed_amount") is not None:
         return figures["claimed_amount"]
     return extract_settlement_amounts(text).get("claimed_amount")
+
+
+def _is_worth(claim, amount: float) -> bool:
+    """Is this claim worth `amount` to the cent? Its recorded claimable subtotal
+    decides; the invoice total only where no subtotal was ever recorded."""
+    value, recorded = claimable_subtotal(claim["invoice_data"])
+    if not recorded:
+        value = (json.loads(claim["invoice_data"] or "{}") or {}).get("amount")
+    return value is not None and abs(float(value) - amount) <= 0.005
+
+
+def _serial_was_guessed(claim_id: int) -> bool:
+    """Does this claim hold its serial only because an acknowledgement, which
+    states no amount, was placed by ordering?"""
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT event_type, detail FROM claim_status_events WHERE claim_id = ? ORDER BY id",
+            (claim_id,),
+        ).fetchall()
+    guessed = False
+    for row in rows:
+        if row["event_type"] == "reference_detached":
+            guessed = False
+        elif "heuristic" in (json.loads(row["detail"] or "{}").get("sr_assigned_by") or ""):
+            guessed = True
+    return guessed
+
+
+def _sole_claim_worth(text: str, amount: float):
+    """The one claim awaiting Petcover, for the pet the letter names, that is worth
+    the amount it states, or None when no claim or several are. A claim whose serial
+    is known, not guessed, is already spoken for."""
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT vc.*, p.name AS pet_name, bt.date AS _txn_date FROM vet_claims vc "
+            "JOIN pets p ON p.id = vc.pet_id JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+            f"WHERE vc.status IN ({','.join('?' * len(AWAITING_REPLY_STATUSES))})",
+            AWAITING_REPLY_STATUSES,
+        ).fetchall()
+    matches = [
+        c
+        for c in rows
+        if _mentions_pet(text, c["pet_name"])
+        and _is_worth(c, amount)
+        and (c["petcover_sr"] is None or _serial_was_guessed(c["id"]))
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _claim_for_sr(submission_claims: list, stated_amount: float | None = None) -> object | None:
@@ -695,13 +757,7 @@ def _claim_for_sr(submission_claims: list, stated_amount: float | None = None) -
     pool = unserialized or submission_claims
 
     if stated_amount is not None:
-        matches = []
-        for claim in pool:
-            value, recorded = claimable_subtotal(claim["invoice_data"])
-            if not recorded:
-                value = (json.loads(claim["invoice_data"] or "{}") or {}).get("amount")
-            if value is not None and abs(float(value) - stated_amount) <= 0.005:
-                matches.append(claim)
+        matches = [claim for claim in pool if _is_worth(claim, stated_amount)]
         if len(matches) == 1:
             return matches[0]
         # Stated an amount, and nothing here is worth it — or two things are.
@@ -1014,14 +1070,33 @@ def process_reply(
 
     claims: list = []
     learn_sr = False
+    sr_source = "heuristic: oldest un-serialized claim"
     # What Petcover says this letter is worth. The strongest routing evidence we
     # get, and free — it is already in the text being classified.
     stated_amount = stated_claim_amount(text)
     unmatched_reason = "needs manual link — no claim matched"
     if reference and sr is not None:
         exact = find_claim_by_reference_and_sr(reference, sr)
-        if exact:
+        owner = _sole_claim_worth(text, stated_amount) if stated_amount is not None else None
+        misplaced = [
+            c
+            for c in exact
+            if owner
+            and c["id"] != owner["id"]
+            and not _is_worth(c, stated_amount)
+            and _serial_was_guessed(c["id"])
+        ]
+        if exact and not misplaced:
             claims = exact  # the serial is already recorded — direct hit
+        elif owner:
+            # The letter's amount is evidence; a serial placed by ordering is not.
+            # Live 2026-12-24: Sr 9, 10 and 11 were all guessed onto the wrong claim.
+            for wrong in [*misplaced, *([owner] if owner["petcover_sr"] is not None else [])]:
+                detach_reference(wrong["id"])
+            with db.get_connection() as conn:
+                claims = conn.execute(f"{_CLAIM_SELECT} WHERE vc.id = ?", (owner["id"],)).fetchall()
+            learn_sr = True
+            sr_source = "amount stated in the letter"
         else:
             # This serial isn't recorded yet. Its claim is an un-serialized
             # sibling (still un-referenced), so find the submission by pet +
@@ -1044,6 +1119,18 @@ def process_reply(
         # Reference only: the thread's non-terminal claims, or — if none yet
         # hold the reference — the submission the ack is teaching it to.
         claims = find_claims_by_reference(reference) or correlate_ack(text)
+        if stated_amount is not None and len(claims) > 1:
+            # Dollar figures belong to one claim, or to one submission sent as a
+            # batch; never to every open claim of a thread.
+            owner = _sole_claim_worth(text, stated_amount)
+            if owner:
+                claims = [owner]
+            elif len({_submission_key(c) for c in claims}) > 1:
+                claims = []
+            unmatched_reason = (
+                f"needs manual link — {reference} states ${stated_amount:,.2f} with no serial, "
+                "and no single open claim is worth that"
+            )
     else:
         # No reference at all — pure ack/early-reply correlation.
         claims = correlate_ack(text)
@@ -1056,7 +1143,7 @@ def process_reply(
         # 2026-07-29 status table it was wrong on every serial we hold. Recording
         # how the link was made is what lets a wrong one be found later; the log
         # currently cannot distinguish a guess from a citation.
-        detail["sr_assigned_by"] = "heuristic: oldest un-serialized claim"
+        detail["sr_assigned_by"] = sr_source
     if event_type == "info_requested":
         # Which party owes the document decides Justin's next move: chase the vet,
         # or supply it himself. Nothing recorded this before — process_reply never

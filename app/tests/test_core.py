@@ -10530,6 +10530,127 @@ def test_a_guessed_serial_is_recorded_as_a_guess():
     assert any("heuristic" in (d.get("sr_assigned_by") or "") for d in rows), rows
 
 
+def _approval_letter(serial_line, claimed, paid):
+    """The live 'Claim Approval' layout of 2026-12-24, space before the colons."""
+    return (
+        f"Pet's name : Ari\nClaim Reference : DC1-27-5628\n{serial_line}"
+        "Condition : Illness (Arthritis)\nYour claim has been approved\n"
+        f"Total amount claimed:\n${claimed:.2f}\nPaid by us:\n${paid:.2f}\n"
+    )
+
+
+def _three_sent_and_one_open(conn):
+    import json as _json
+
+    aari = _aari(conn)
+    ids = [
+        _insert_claim(
+            conn,
+            aari,
+            _relative_date(days),
+            condition="Arthritis",
+            draft_id=f"d-{amount}",
+            amount=-amount,
+            invoice_data=_json.dumps({"amount": amount, "claimable_amount": amount}),
+        )
+        for days, amount in ((30, 171.79), (50, 119.95), (80, 400.74))
+    ]
+    bystander = _insert_claim(
+        conn, aari, _relative_date(400), status="below_excess", reference="DC1-27-5628", sr=3
+    )
+    return ids, bystander
+
+
+def _paid(claim_id):
+    import json as _json
+
+    with db.get_connection() as conn:
+        return [
+            _json.loads(r["detail"]).get("paid_amount")
+            for r in conn.execute(
+                "SELECT detail FROM claim_status_events WHERE claim_id = ? "
+                "AND event_type = 'approved' ORDER BY id",
+                (claim_id,),
+            )
+        ]
+
+
+def test_each_approval_letter_reaches_only_the_claim_it_pays():
+    """Live 2026-12-24: three approvals were each recorded on every open claim, so
+    every card quoted the last one's figures. The acknowledgements, which state no
+    amount, had also been guessed onto the wrong claims."""
+    _fresh_db()
+    with db.get_connection() as conn:
+        ids, bystander = _three_sent_and_one_open(conn)
+    for sr in (9, 10, 11):
+        claim_status.process_reply(
+            f"ack-{sr}",
+            "PetCover - Acknowledgement Letter",
+            f"Pet's name: Ari\nClaim Reference: DC1-27-5628 Sr {sr}\nCondition: Arthritis",
+        )
+    assert [_claim_row(i)["petcover_sr"] for i in ids] != [9, 10, 11], "the guess must be wrong"
+
+    letters = ((9, 171.79, 14.16), (10, 119.95, 77.97), (11, 400.74, 260.48))
+    for sr, claimed, paid in letters:
+        claim_status.process_reply(
+            f"ok-{sr}",
+            "PetCover Letter - Claim Approval",
+            _approval_letter(f"Treatment number : {sr}\n", claimed, paid),
+        )
+    for sr, _, _ in letters:
+        claim_status.process_reply(
+            f"eft-{sr}",
+            "PetCover Letter - Claim Settlement EFT Template",
+            f"Pet's name: Ari\nClaim Reference: DC1-27-5628 Sr {sr}\n"
+            "Your claim payment has been processed",
+        )
+    for claim_id, (sr, _, paid) in zip(ids, letters):
+        row = _claim_row(claim_id)
+        assert (row["petcover_sr"], row["status"]) == (sr, "settled"), dict(row)
+        assert _paid(claim_id) == [paid]
+    assert _paid(bystander) == [] and _claim_row(bystander)["status"] == "below_excess"
+
+
+def test_an_acknowledgement_goes_to_a_claim_for_the_condition_it_prints():
+    """Live 2026-12-23: an "Arthritis" letter landed on the dental claim because it
+    was sent last, so the "Dental extraction" letter landed on an arthritis one."""
+    _fresh_db()
+    with db.get_connection() as conn:
+        aari = _aari(conn)
+        arthritis = [
+            _insert_claim(conn, aari, _relative_date(d), condition="Arthritis") for d in (30, 50)
+        ]
+        dental = _insert_claim(
+            conn, aari, _relative_date(90), condition="Dental disease and extraction"
+        )
+    subject = "PetCover - Acknowledgement Letter"
+    body = "Pet's name: Ari\nClaim Reference: {}\nCondition: {}\n"
+    claim_status.process_reply("a1", subject, body.format("DC1-27-5628 Sr 9", "Arthritis"))
+    claim_status.process_reply("a2", subject, body.format("DC1-26-0001 Sr 1", "Dental extraction"))
+    assert _claim_row(dental)["petcover_reference"] == "DC1-26-0001"
+    held = {_claim_row(i)["petcover_reference"] for i in arthritis}
+    assert held == {"DC1-27-5628", None}
+
+
+def test_an_amount_without_a_serial_is_never_spread_over_a_thread():
+    _fresh_db()
+    with db.get_connection() as conn:
+        ids, bystander = _three_sent_and_one_open(conn)
+        conn.execute(
+            "UPDATE vet_claims SET petcover_reference = 'DC1-27-5628' WHERE id IN (?, ?, ?)", ids
+        )
+    subject = "PetCover Letter - Claim Approval"
+    claim_status.process_reply("no-sr", subject, _approval_letter("", 119.95, 77.97))
+    assert [_paid(i) for i in (*ids, bystander)] == [[], [77.97], [], []]
+    claim_status.process_reply("no-one", subject, _approval_letter("", 88.00, 57.20))
+    assert [_paid(i) for i in (*ids, bystander)] == [[], [77.97], [], []]
+    with db.get_connection() as conn:
+        detail = conn.execute(
+            "SELECT detail FROM claim_status_events WHERE raw_email_id = 'no-one'"
+        ).fetchall()
+    assert len(detail) == 1 and "needs manual link" in detail[0]["detail"]
+
+
 def test_a_serial_letter_attaches_by_the_amount_it_states():
     """Petcover's letter says what it assessed, and exactly one claim is worth
     that. The ordering heuristic this replaces was measured wrong on every
