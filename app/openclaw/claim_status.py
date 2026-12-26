@@ -1584,6 +1584,152 @@ def _validate_settlement(claim, detail: dict, txn_date_iso: str) -> str | None:
     return None
 
 
+def latest_settlement_detail(claim_id: int) -> dict:
+    """The dollar breakdown for a claim's settlement. Lives on the 'approved'
+    event now (the newer letter template) or on 'settled' itself (the older
+    PDF-attachment style) — the later dollar-less 'payment processed' settled
+    email carries neither, so check both event types and take whichever has
+    figures, most recent first."""
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT detail FROM claim_status_events WHERE claim_id = ? "
+            "AND event_type IN ('approved', 'settled') ORDER BY created_at DESC",
+            (claim_id,),
+        ).fetchall()
+    for row in rows:
+        detail = json.loads(row["detail"] or "{}")
+        if detail.get("paid_amount") is not None:
+            return detail
+    return json.loads(rows[0]["detail"] or "{}") if rows else {}
+
+
+def payment_lines(claim_ids: list[int]) -> list[str]:
+    """One Petcover payment as Justin checks it: vet, treatment date, vet bill, what
+    we claimed, what we expected, what was paid, and what makes up the difference.
+    Empty when Petcover has stated no payment.
+
+    `claim_ids` is one claim, or several that one letter paid together.
+
+    Both sides use one formula, (amount - excess - other deductions) x rate, so each
+    input that differs has an exact dollar effect. Whatever the letter's own figures
+    leave over is said to be unexplained, never given a guessed reason."""
+    detail = latest_settlement_detail(claim_ids[0])
+    paid = detail.get("paid_amount")
+    if paid is None:
+        return []
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT vc.invoice_data, bt.date, bt.amount, bt.merchant FROM vet_claims vc "
+            "JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+            f"WHERE vc.id IN ({','.join('?' * len(claim_ids))}) ORDER BY bt.date, vc.id",
+            claim_ids,
+        ).fetchall()
+    claims = [c for entry in visit_ledger() for c in entry["claims"] if c["id"] in claim_ids]
+
+    vets = dict.fromkeys(
+        r["merchant"].title() if r["merchant"].isupper() else r["merchant"] for r in rows
+    )
+    dates = dict.fromkeys(
+        day if known else f"{day} (bank charge date, none on the invoice)"
+        for day, known in (treatment_date(r["invoice_data"], r["date"]) for r in rows)
+    )
+    bills = [
+        (json.loads(r["invoice_data"] or "{}") or {}).get("amount") or abs(r["amount"])
+        for r in rows
+    ]
+    charge = abs(rows[0]["amount"])
+    on_card = (
+        f" (part of a ${charge:,.2f} charge)"
+        if len(rows) == 1 and charge - bills[0] > SETTLEMENT_TOLERANCE
+        else ""
+    )
+    lines = [
+        f"🏥 Vet: {', '.join(vets)}",
+        f"📅 Treated: {', '.join(dates)}",
+        f"🧾 Vet bill: ${sum(bills):,.2f}{on_card}",
+    ]
+
+    claimed = detail.get("claimed_amount")
+    excess = detail.get("fixed_excess_stated") or 0.0
+    non_claimable = detail.get("non_claimable_stated") or 0.0
+    percentage_excess = detail.get("percentage_excess_stated") or 0.0
+    age_percent = detail.get("age_contribution_percent")
+
+    unknown = [c["forecast"]["note"] for c in claims if not c["forecast"]["available"]]
+    if unknown or len(claims) < len(claim_ids):
+        note = unknown[0] if unknown else "not in the visit ledger"
+        lines += [f"🎯 Expected: not known ({note})", f"💰 Petcover paid: ${paid:,.2f}"]
+        if claimed is not None:
+            taken = [f"${excess:,.2f} excess"] if excess else []
+            taken += [f"${non_claimable:,.2f} not covered"] if non_claimable else []
+            taken += [f"{age_percent:.0%} your share"] if age_percent else []
+            lines.append(
+                f"Petcover assessed ${claimed:,.2f}"
+                + (f", less {', '.join(taken)}" if taken else "")
+            )
+        return lines
+
+    rate = config.PETCOVER_BENEFIT_RATE
+    claimable = sum(c["claimable"] for c in claims)
+    our_excess = sum(c["forecast"]["excess"] for c in claims)
+    expected = sum(c["forecast"]["value"] for c in claims)
+    uncapped = (claimable - our_excess) * rate
+    basis = f"{rate:.0%} of ${claimable:,.2f}"
+    basis += f" after ${our_excess:,.2f} excess" if our_excess else ""
+    basis += ", limited by the yearly cap" if uncapped - expected > 0.05 else ""
+    lines += [
+        f"📤 Claimed: ${claimable:,.2f}",
+        f"🎯 Expected: ${expected:,.2f} ({basis})",
+        f"💰 Petcover paid: ${paid:,.2f}",
+    ]
+    gap = round(paid - expected, 2)
+    if abs(gap) < 0.05:
+        return [*lines, "✅ Paid as expected"]
+
+    effects = []
+    if claimed is not None:
+        if abs(claimed - claimable) > 0.005:
+            why = f"Petcover assessed ${claimed:,.2f}, not the ${claimable:,.2f} claimed"
+            others = _claims_whose_invoice_matches(claimed, claim_ids[0])
+            if others and len(claim_ids) == 1:
+                whose = ", ".join(f"#{i}" for i in others)
+                why += f" (that is the amount of {whose}, so this letter may be for it)"
+            effects.append((why, (claimed - claimable) * rate))
+        if abs(excess - our_excess) > 0.005:
+            if not our_excess:
+                why = (
+                    f"${excess:,.2f} excess taken here; we expected it to come off an earlier claim"
+                )
+            elif not excess:
+                why = f"No excess taken here; we expected ${our_excess:,.2f}"
+            else:
+                why = f"${excess:,.2f} excess taken; we expected ${our_excess:,.2f}"
+            effects.append((why, (our_excess - excess) * rate))
+        if non_claimable:
+            effects.append((f"${non_claimable:,.2f} not covered", -non_claimable * rate))
+        if percentage_excess:
+            effects.append(
+                (f"${percentage_excess:,.2f} percentage excess", -percentage_excess * rate)
+            )
+        if age_percent is not None and abs(1 - age_percent - rate) > 0.0005:
+            base = claimed - excess - non_claimable - percentage_excess
+            effects.append(
+                (
+                    f"Petcover paid {1 - age_percent:.0%}; we expected {rate:.0%}",
+                    base * (1 - age_percent - rate),
+                )
+            )
+        if uncapped - expected > 0.05:
+            effects.append(("We expected the yearly cap to limit this", uncapped - expected))
+    unexplained = gap - sum(effect for _, effect in effects)
+    if abs(unexplained) >= 0.05:
+        effects.append(("Petcover's letter does not explain this part", unexplained))
+    lines.append(f"⚠️ ${abs(gap):,.2f} {'less' if gap < 0 else 'more'} than expected, because:")
+    return lines + [
+        f"  • {why}: {'−' if effect < 0 else '+'}${abs(effect):,.2f}" for why, effect in effects
+    ]
+
+
 def link_event(event_id: int, claim_id: int) -> bool:
     """Manually attaches an unlinked event to a claim (the dashboard's answer
     to 'needs manual link'). Link only — deliberately does NOT rewrite the
@@ -1829,6 +1975,7 @@ def _apply_excess_and_cap(rows: list, excess, cap, anniversary: str | None = Non
     year_totals: dict[str, float] = {}
     row_values: dict[int, float] = {}
     row_notes: dict[int, list] = {}
+    row_excess: dict[int, float] = {}
     for (condition, year), group in by_condition.items():
         remaining_excess = excess
         group_claimable = sum(g["amount"] for g in group)
@@ -1858,6 +2005,7 @@ def _apply_excess_and_cap(rows: list, excess, cap, anniversary: str | None = Non
                 note = f"est. after ${excess:.0f} excess{benefit}"
             row_id = id(p["row"])
             row_values[row_id] = row_values.get(row_id, 0.0) + value
+            row_excess[row_id] = row_excess.get(row_id, 0.0) + absorbed
             row_notes.setdefault(row_id, []).append(note)
 
     for r in priced:
@@ -1867,6 +2015,7 @@ def _apply_excess_and_cap(rows: list, excess, cap, anniversary: str | None = Non
             "value": round(row_values.get(row_id, 0.0), 2),
             "note": "; ".join(row_notes.get(row_id, [])),
             "estimate": True,
+            "excess": round(row_excess.get(row_id, 0.0), 2),
         }
 
 
@@ -1965,6 +2114,7 @@ def visit_ledger() -> list:
     # Settled claims override the estimate with what Petcover actually paid.
     for pet_claims in by_pet.values():
         for cl in pet_claims:
+            cl["forecast"] = cl["expected"]  # what a payment is checked against
             if cl["settled_paid"] is not None:
                 cl["expected"] = {
                     "available": True,

@@ -152,25 +152,6 @@ def _owed_by(claim_id: int) -> str | None:
     return json.loads(row["detail"] or "{}").get("owed_by") if row else None
 
 
-def _latest_settlement_detail(claim_id: int) -> dict:
-    """The dollar breakdown for a claim's settlement. Lives on the 'approved'
-    event now (the newer letter template) or on 'settled' itself (the older
-    PDF-attachment style) — the later dollar-less 'payment processed' settled
-    email carries neither, so check both event types and take whichever has
-    figures, most recent first."""
-    with db.get_connection() as conn:
-        rows = conn.execute(
-            "SELECT detail FROM claim_status_events WHERE claim_id = ? "
-            "AND event_type IN ('approved', 'settled') ORDER BY created_at DESC",
-            (claim_id,),
-        ).fetchall()
-    for row in rows:
-        detail = json.loads(row["detail"] or "{}")
-        if detail.get("paid_amount") is not None:
-            return detail
-    return json.loads(rows[0]["detail"] or "{}") if rows else {}
-
-
 def _batch_key(claim) -> str:
     """Claims sharing one draft are one submission (one Gmail draft, sent as a
     unit) — notify about them together, not once per claim. Flagged pending
@@ -178,6 +159,10 @@ def _batch_key(claim) -> str:
     unreadable vet attachment are one problem, one message."""
     if claim["status"] == "pending_match":
         return f"pending:{claim['txn_merchant']}:{claim['flag']}"
+    if claim["status"] in ("approved", "settled") and claim["petcover_sr"] is not None:
+        # Petcover pays per serial, one letter each, whatever email the claims went
+        # in. Grouped by draft, every claim quoted the first one's figures.
+        return f"claim-{claim['id']}"
     return claim["draft_id"] or f"claim-{claim['id']}"
 
 
@@ -295,25 +280,17 @@ def _summarize_group(group) -> str | None:
         return f"{label}: acknowledged by Petcover."
     if status == "below_excess":
         return f"{label}: under the fixed excess — not yet payable, invoice kept on file."
-    if status == "approved":
-        detail = _latest_settlement_detail(group[0]["id"])
-        claimed, paid = detail.get("claimed_amount"), detail.get("paid_amount")
-        base = f"{label}: approved by Petcover"
-        base += (
-            f" — claimed ${claimed:.2f}, paid ${paid:.2f}."
-            if claimed is not None and paid is not None
-            else "."
-        )
-        flag = group[0]["flag"]
-        return f"⚠ {base}\n{flag}" if flag and "mismatch" in flag else base
+    if status in ("approved", "settled"):
+        head = f"{label}: approved by Petcover." if status == "approved" else f"{label}: settled."
+        flag = group[0]["flag"] or ""
+        if flag.startswith(claim_status.SETTLEMENT_FLAG_PREFIXES):
+            head = f"⚠ {head}"
+        lines = [head, *claim_status.payment_lines([c["id"] for c in group])]
+        if "settlement mismatch" in flag:
+            lines.append(flag)
+        return "\n".join(lines)
     if status == "declined":
         return f"{label}: declined by Petcover."
-    if status == "settled":
-        detail = _latest_settlement_detail(group[0]["id"])
-        claimed, paid = detail.get("claimed_amount"), detail.get("paid_amount")
-        if claimed is not None and paid is not None:
-            return f"{label}: settled — claimed ${claimed:.2f}, paid ${paid:.2f}."
-        return f"{label}: settled."
     return None
 
 
@@ -470,6 +447,10 @@ def notify_claim_states(send_fn=None) -> None:
         elif _needs_condition(lead) and lead["pet_id"]:
             markup = commands._action_buttons(
                 {"kind": "set_condition", "claim_id": lead["id"], "pet_id": lead["pet_id"]}
+            )
+        elif claim_status._action_kind_from_row(lead) == "dismiss_mismatch":
+            markup = commands._action_buttons(
+                {"kind": "dismiss_mismatch", "claim_id": lead["id"], "flag": lead["flag"]}
             )
         else:
             markup = None

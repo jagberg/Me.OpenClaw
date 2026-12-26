@@ -675,7 +675,16 @@ def _action_card_text(action: dict) -> str:
             lines.append(money)
         lines.append(f"seen {action['date']} ({action['age_days']}d ago) · link on the dashboard")
         return "\n".join(lines)
-    if members:
+    payment = (
+        claim_status.payment_lines([action["claim_id"]])
+        if action["kind"] in ("dismiss_mismatch", "awaiting_petcover_clarification")
+        else []
+    )
+    if payment:
+        who = " · ".join(filter(None, [action["pet_name"], action["condition_text"]]))
+        lines = [head, f"Claim #{action['claim_id']}{' · ' + _esc(who) if who else ''}"]
+        lines += [_esc(line) for line in payment]
+    elif members:
         lines = [
             head,
             f"{action['group_id']} · {len(members)} claims · ${abs(action['amount']):,.2f}",

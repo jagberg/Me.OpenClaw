@@ -10632,6 +10632,126 @@ def test_an_acknowledgement_goes_to_a_claim_for_the_condition_it_prints():
     assert held == {"DC1-27-5628", None}
 
 
+def _paid_claim(conn, days, amount, paid, *, claimable=True, draft=None, sr=None, **letter):
+    """A settled arthritis claim with the figures its approval letter stated."""
+    import json as _json
+
+    invoice = {"amount": amount, "date": _relative_date(days + 3)}
+    if claimable:
+        invoice["claimable_amount"] = amount
+    claim_id = _insert_claim(
+        conn,
+        _aari(conn),
+        _relative_date(days),
+        status="settled",
+        condition="Arthritis",
+        amount=-amount,
+        merchant="PAYMENT CARD VET",
+        reference="DC1-27-5628",
+        sr=sr,
+        draft_id=draft,
+        invoice_data=_json.dumps(invoice),
+    )
+    detail = {"claimed_amount": amount, "age_contribution_percent": 0.35, "paid_amount": paid}
+    conn.execute(
+        "INSERT INTO claim_status_events (claim_id, event_type, raw_email_id, detail, created_at) "
+        "VALUES (?, 'approved', ?, ?, ?)",
+        (claim_id, f"mail-{claim_id}", _json.dumps({**detail, **letter}), _relative_date(1)),
+    )
+    conn.execute("UPDATE bank_transactions SET vet_flag = 1 WHERE merchant = 'PAYMENT CARD VET'")
+    return claim_id
+
+
+def _with_excess(conn):
+    conn.execute(
+        "UPDATE pets SET annual_excess = 150, annual_cap = 10000, policy_anniversary = NULL "
+        "WHERE name = 'Aari'"
+    )
+
+
+def test_a_payment_card_says_why_it_is_not_what_we_expected():
+    """Justin, 2026-12-25: vet, treatment date, vet bill, expected, paid, and why
+    they differ. Figures are the live ones: the excess came off #27, not #30."""
+    _fresh_db()
+    with db.get_connection() as conn:
+        _with_excess(conn)
+        early = _paid_claim(conn, 3, 400.74, 260.48)
+        late = _paid_claim(conn, 2, 171.79, 14.16, fixed_excess_stated=150.0)
+        part = _paid_claim(conn, 1, 580.74, 289.73, non_claimable_stated=135.0)
+        exact = _paid_claim(conn, 1, 119.95, 77.97)
+        odd = _paid_claim(conn, 1, 100.00, 50.00)
+    text = {i: "\n".join(claim_status.payment_lines([i])) for i in (early, late, part, exact, odd)}
+
+    for want in (
+        "Vet: Payment Card Vet",
+        f"Treated: {_relative_date(5)}",
+        "Vet bill: $171.79",
+        "Expected: $111.66 (65% of $171.79)",
+        "Petcover paid: $14.16",
+        "$97.50 less than expected",
+        "$150.00 excess taken here; we expected it to come off an earlier claim: −$97.50",
+    ):
+        assert want in text[late], (want, text[late])
+    assert "Expected: $162.98 (65% of $400.74 after $150.00 excess)" in text[early], text[early]
+    assert "No excess taken here; we expected $150.00: +$97.50" in text[early], text[early]
+    assert "$135.00 not covered: −$87.75" in text[part], text[part]
+    assert "Paid as expected" in text[exact] and "because" not in text[exact], text[exact]
+    assert "does not explain this part: −$15.00" in text[odd], text[odd]
+
+
+def test_a_payment_for_another_claims_amount_says_whose_it_is():
+    from openclaw import commands
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        _with_excess(conn)
+        other = _paid_claim(conn, 3, 400.74, 260.48)
+        wrong = _paid_claim(conn, 1, 55.74, 260.48, claimed_amount=400.74)
+        unknown = _paid_claim(conn, 1, 45.00, 29.25, claimable=False)
+        conn.execute(
+            "UPDATE vet_claims SET flag = 'assessment difference — x' WHERE id = ?", (wrong,)
+        )
+    card = next(a for a in claim_status.pending_actions() if a["claim_id"] == wrong)
+    text = commands._action_card_text(card)
+    assert f"#{wrong}" in text and "Vet bill: $55.74" in text, text
+    assert "assessed $400.74, not the $55.74 claimed" in text and f"of #{other}," in text, text
+
+    lines = "\n".join(claim_status.payment_lines([unknown]))
+    assert "Expected: not known" in lines and "Petcover paid: $29.25" in lines, lines
+    assert "Claimed:" not in lines, "the vet bill must not stand in for the claim amount"
+
+    with db.get_connection() as conn:
+        conn.execute("UPDATE bank_transactions SET vet_flag = 0")
+    lines = "\n".join(claim_status.payment_lines([other]))
+    assert "Expected: not known" in lines and "$0.00" not in lines, lines
+
+
+def test_claims_sent_in_one_email_but_paid_separately_get_their_own_figures():
+    """Petcover pays per serial. Grouped by draft, both claims quoted the first
+    one's payment; a questioned payment also carries its answer buttons."""
+    from openclaw import pipeline
+
+    _fresh_db()
+    with db.get_connection() as conn:
+        _with_excess(conn)
+        first = _paid_claim(conn, 3, 400.74, 260.48, draft="one-email", sr=1)
+        second = _paid_claim(conn, 2, 119.95, 77.97, draft="one-email", sr=2)
+        conn.execute(
+            "UPDATE vet_claims SET flag = 'assessment difference — x' WHERE id = ?", (second,)
+        )
+    sent = []
+    pipeline.notify_claim_states(send_fn=lambda text, markup=None: sent.append((text, markup)))
+    by_claim = {i: next(m for m in sent if f"#{i})" in m[0]) for i in (first, second)}
+    assert len(sent) == 2
+    assert "paid: $260.48" in by_claim[first][0] and "$77.97" not in by_claim[first][0]
+    assert "paid: $77.97" in by_claim[second][0] and "$260.48" not in by_claim[second][0]
+    assert by_claim[first][1] is None
+    assert [b["command"] for b in by_claim[second][1]] == [
+        f"/dismiss {second}",
+        f"/moreinfo {second}",
+    ]
+
+
 def test_an_amount_without_a_serial_is_never_spread_over_a_thread():
     _fresh_db()
     with db.get_connection() as conn:

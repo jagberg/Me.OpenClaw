@@ -73,7 +73,11 @@ Notified states have grown since this capability shipped and now include `approv
 
 #### Scenario: Approval carries the figures
 - **WHEN** a claim is approved and the event carries claimed/paid amounts
-- **THEN** the message includes them, and flags any mismatch against our own expectation
+- **THEN** the message carries the payment lines (see "A payment is shown with the reasons it differs from what we expected"), and flags any mismatch against our own expectation
+
+#### Scenario: One email, separate payments
+- **WHEN** two claims sent in one draft are approved under their own serials
+- **THEN** each gets its own message with its own figures
 
 #### Scenario: Under the excess
 - **WHEN** a claim comes back below the fixed excess
@@ -351,6 +355,26 @@ builder.
 #### Scenario: A recorded zero claimable subtotal
 - **WHEN** an action card is built for claim #20, whose `claimable_amount` is 0.0
 - **THEN** the card shows `Claim amount: $0.00`, distinct from `Not recorded`
+
+### Requirement: A payment is shown with the reasons it differs from what we expected
+
+Every Telegram message about a Petcover payment (the approved and settled messages, and the review
+card with **Acceptable** / **More Info**) SHALL state the vet, the treatment date, the vet bill, the
+claim amount, the expected payment and the amount paid, from `claim_status.payment_lines`. On these
+cards this replaces the generic claim-amount and expected-payment lines.
+
+- The treatment date comes from the invoice; when the invoice states none, the bank charge date is shown and labelled as such.
+- The expected payment is the ledger's own estimate (`_apply_excess_and_cap`), never the paid amount that later replaces it on the dashboard.
+- When paid and expected differ by 5 cents or more, each input that differs (amount assessed, excess, amount not covered, percentage excess, rate, yearly cap) SHALL be listed with its dollar effect. Any remainder SHALL be stated as not explained by Petcover's letter, never given a guessed reason.
+- When the claim amount was never recorded, the expected payment is "not known" and the letter's own deductions are listed instead. The vet bill SHALL NOT stand in for the claim amount.
+
+#### Scenario: The excess came off a different claim
+- **WHEN** Petcover pays $14.16 on a $171.79 claim after taking the $150.00 excess, and the ledger expected an earlier claim to absorb it
+- **THEN** the card shows expected $111.66, paid $14.16, and "$150.00 excess taken here; we expected it to come off an earlier claim: −$97.50"
+
+#### Scenario: The letter's amount is another claim's
+- **WHEN** the amount Petcover assessed is not this claim's, and equals another claim's
+- **THEN** the card names that claim, so the letter's place can be questioned before tapping Acceptable
 
 ### Requirement: Every action card names who is waiting on what
 
