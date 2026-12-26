@@ -221,11 +221,33 @@ The OAuth token can send (`gmail.compose`), so this is enforced by code and a go
 - **THEN** the agent sends nothing and points him to `/actions`
 
 ### Requirement: The command menu lists only what works from the menu
-Telegram's menu sends a command with no arguments, so it SHALL list only commands that are useful bare or that Justin has to type, ordered by group: claims (`/actions`, `/history`), vets (`/chase`, `/vetemail`), bank (`/upload_tx`). Every other command SHALL stay registered, because card buttons use them.
+Telegram's menu sends a command with no arguments, so it SHALL list only commands that are useful bare or that Justin has to type, ordered by group: claims (`/actions`, `/history`, `/fix`), vets (`/chase`, `/vetemail`), bank (`/upload_tx`). Every other command SHALL stay registered, because card buttons use them.
 
 #### Scenario: Follow-up tapped in the menu
 - **WHEN** Justin sends `/chase` with no claim id
 - **THEN** he gets one button per claim still missing its invoice, and nothing is sent to a vet
+
+### Requirement: Correcting a claim that is not sent yet
+`/fix` SHALL list the claims that have not gone to Petcover, and `/fix <claim id>` SHALL offer to reject the invoice, change the pet or change the condition, whatever the claim's flag says. When the claim's Petcover email is already drafted, that draft SHALL be deleted before anything changes, and every claim it held SHALL be drafted again.
+
+#### Scenario: The invoice belongs to another visit
+- **WHEN** Justin taps Wrong invoice
+- **THEN** the claim loses that invoice, that email is not matched to it again, and the search restarts
+
+#### Scenario: The old draft cannot be deleted
+- **WHEN** Gmail refuses to delete the draft
+- **THEN** the claim is left as it was and he is told
+
+#### Scenario: The claim is already with Petcover
+- **WHEN** Justin opens `/fix` for a claim that has been sent
+- **THEN** the card says so and has no buttons
+
+### Requirement: An open merge question stays answerable
+`/actions` SHALL show an open merge proposal once, with its Merge and Not the same invoice buttons, not once per charge.
+
+#### Scenario: The original merge message is gone
+- **WHEN** a merge proposal is open and Justin runs `/actions`
+- **THEN** one card asks the question with both buttons
 
 ### Requirement: Following up a missing invoice
 The system SHALL let Justin follow up a vet from Telegram. What the vet was asked SHALL be read from sent mail, never from the claim row. A follow-up SHALL be sent only on Justin's tap, after the card shows the exact email. A vet email that arrives while a requested invoice is still missing SHALL be shown to him once (ADR-0035).

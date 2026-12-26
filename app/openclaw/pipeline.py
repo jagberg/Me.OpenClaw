@@ -328,40 +328,11 @@ def notify_split_proposals(send_fn=None) -> None:
             "SELECT * FROM split_proposals WHERE status = 'open' AND notified_at IS NULL"
         ).fetchall()
     for proposal in proposals:
-        claim_ids = json.loads(proposal["claim_ids"])
-        invoice = json.loads(proposal["invoice_json"])
-        with db.get_connection() as conn:
-            claims = [
-                dict(r)
-                for r in conn.execute(
-                    f"SELECT vet_claims.id, bank_transactions.amount, bank_transactions.date, "
-                    f"bank_transactions.merchant FROM vet_claims "
-                    f"JOIN bank_transactions ON bank_transactions.id = vet_claims.transaction_id "
-                    f"WHERE vet_claims.id IN ({','.join('?' * len(claim_ids))}) ORDER BY vet_claims.id",
-                    claim_ids,
-                )
-            ]
-        if len(claims) != len(claim_ids):
+        card = commands.merge_card(proposal["id"])
+        if card is None:
             continue
-        total = float(invoice["amount"])
-        combined = sum(abs(c["amount"]) for c in claims)
-        primary = max(claims, key=lambda c: (abs(c["amount"]), -c["id"]))
-        others = [c for c in claims if c["id"] != primary["id"]]
-        lines = [
-            f"🔀 One invoice paid over {len(claims)} charges — {claims[0]['merchant']}",
-            f"Invoice {invoice.get('date') or '(no date)'} for ${total:.2f}:",
-            *[f" • #{c['id']} — ${abs(c['amount']):.2f} ({c['date']})" for c in claims],
-            f"Charges together: ${combined:.2f}.",
-        ]
-        if invoice.get("payments_confirmed"):
-            lines.append("The invoice's own payment records list both charge amounts.")
-        lines.append(
-            f"Merge? #{primary['id']} will carry the invoice; "
-            f"#{', #'.join(str(c['id']) for c in others)} closes as its other payment. "
-            "(Petcover sees the invoice, not the bank charges — no split needed.)"
-        )
-        text = "\n".join(lines)
-        markup = commands.merge_buttons(proposal["id"])
+        text, markup = card["text"], card["buttons"]
+        total = float(json.loads(proposal["invoice_json"])["amount"])
         # attach the invoice pages themselves so the merge can be reviewed in place
         document = None
         if send_fn is None:

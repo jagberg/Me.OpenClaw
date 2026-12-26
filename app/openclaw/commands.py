@@ -234,6 +234,52 @@ def merge_buttons(proposal_id: int) -> list[dict]:
     ]
 
 
+def merge_card(proposal_id: int) -> dict | None:
+    """One invoice, several charges: the question, and the taps that answer it.
+    None when the proposal is no longer open."""
+    import json
+
+    with db.get_connection() as conn:
+        proposal = conn.execute(
+            "SELECT * FROM split_proposals WHERE id = ? AND status = 'open'", (proposal_id,)
+        ).fetchone()
+    if proposal is None:
+        return None
+    claim_ids = json.loads(proposal["claim_ids"])
+    invoice = json.loads(proposal["invoice_json"])
+    with db.get_connection() as conn:
+        claims = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT vet_claims.id, bank_transactions.amount, bank_transactions.date, "
+                f"bank_transactions.merchant FROM vet_claims "
+                f"JOIN bank_transactions ON bank_transactions.id = vet_claims.transaction_id "
+                f"WHERE vet_claims.id IN ({','.join('?' * len(claim_ids))}) ORDER BY vet_claims.id",
+                claim_ids,
+            )
+        ]
+    if len(claims) != len(claim_ids):
+        return None
+    total = float(invoice["amount"])
+    combined = sum(abs(c["amount"]) for c in claims)
+    primary = max(claims, key=lambda c: (abs(c["amount"]), -c["id"]))
+    others = [c for c in claims if c["id"] != primary["id"]]
+    lines = [
+        f"🔀 One invoice paid over {len(claims)} charges — {claims[0]['merchant']}",
+        f"Invoice {invoice.get('date') or '(no date)'} for ${total:.2f}:",
+        *[f" • #{c['id']} — ${abs(c['amount']):.2f} ({c['date']})" for c in claims],
+        f"Charges together: ${combined:.2f}.",
+    ]
+    if invoice.get("payments_confirmed"):
+        lines.append("The invoice's own payment records list both charge amounts.")
+    lines.append(
+        f"Merge? #{primary['id']} will carry the invoice; "
+        f"#{', #'.join(str(c['id']) for c in others)} closes as its other payment. "
+        "(Petcover sees the invoice, not the bank charges — no split needed.)"
+    )
+    return {"text": "\n".join(lines), "buttons": merge_buttons(proposal_id)}
+
+
 # --- text builders, moved verbatim from `telegram_bot` 2026-08-02 -------------
 # No transport in any of them, and the module holding them is deleted at the
 # cutover. `telegram_bot` imports them back so both paths render identically.
@@ -787,6 +833,79 @@ def _action_buttons(action: dict) -> list[dict]:
     return []
 
 
+FIX_PICK_LIMIT = 15
+_UNSENT = "('pending_match', 'matched', 'drafted')"
+
+
+def fix_card(claim_id: int | None) -> dict:
+    """`/fix`: correct what is already on a claim that has not gone to Petcover.
+    /actions asks for what is missing; nothing there offers to change an answer,
+    or to drop an invoice that looks complete but belongs to another visit."""
+    import json
+
+    query = (
+        "SELECT vc.*, bt.date AS txn_date, bt.amount AS txn_amount, bt.merchant, p.name AS pet_name "
+        "FROM vet_claims vc JOIN bank_transactions bt ON bt.id = vc.transaction_id "
+        "LEFT JOIN pets p ON p.id = vc.pet_id "
+    )
+    if claim_id is None:
+        with db.get_connection() as conn:
+            rows = conn.execute(
+                f"{query} WHERE vc.status IN {_UNSENT} ORDER BY bt.date DESC, vc.id DESC"
+            ).fetchall()
+        if not rows:
+            return {"text": "🛠 Every claim is already with Petcover or closed.", "buttons": []}
+        text = "🛠 Which claim is wrong?"
+        if len(rows) > FIX_PICK_LIMIT:
+            text += f"\nNewest {FIX_PICK_LIMIT} of {len(rows)}. For another: /fix <claim id>"
+        return {
+            "text": text,
+            "buttons": [
+                _command_button(
+                    f"#{r['id']} {r['pet_name'] or 'No pet'} · {claim_card._vet_name(r['merchant'])}"
+                    f" ${abs(r['txn_amount']):,.2f}",
+                    f"/fix {r['id']}",
+                )
+                for r in rows[:FIX_PICK_LIMIT]
+            ],
+        }
+
+    with db.get_connection() as conn:
+        row = conn.execute(f"{query} WHERE vc.id = ?", (claim_id,)).fetchone()
+    if row is None:
+        return {"text": f"No claim #{claim_id} found.", "buttons": []}
+    head = (
+        f"🛠 FIX CLAIM #{claim_id}\n{claim_card._vet_name(row['merchant'])} · "
+        f"${abs(row['txn_amount']):,.2f} charged {row['txn_date']}"
+    )
+    if row["status"] not in ("pending_match", "matched", "drafted"):
+        return {
+            "text": f"{head}\nIt is past the point of changing here (status: {row['status']}).",
+            "buttons": [],
+        }
+    lines = [head, f"🐾 {row['pet_name'] or 'no pet yet'}", *_invoice_lines(claim_id)]
+    invoice = json.loads(row["invoice_data"]) if row["invoice_data"] else {}
+    if invoice.get("amount") is not None:
+        lines.append(f"Invoice total ${invoice['amount']:,.2f}, dated {invoice.get('date') or '?'}")
+    if row["status"] == "drafted":
+        lines.append("📧 Its Petcover email isn't sent. A change here deletes that draft.")
+    lines.append("What's wrong?")
+    buttons = []
+    if row["matched_email_id"]:
+        buttons.append(_command_button("❌ Wrong invoice", f"/unmatch {claim_id}"))
+    buttons += [
+        _command_button(f"🐾 It's {name}", f"/pet {claim_id} {name}")
+        for name in db.list_pet_names()
+        if name != row["pet_name"]
+    ]
+    buttons.append(
+        _command_button(
+            f"✏️ {'Change' if row['condition_text'] else 'Set'} condition", f"/mark {claim_id}"
+        )
+    )
+    return {"text": "\n".join(lines), "buttons": buttons}
+
+
 def actions_cards() -> list[dict]:
     """The /actions run, as cards that all go out in one burst.
 
@@ -839,11 +958,17 @@ def actions_cards() -> list[dict]:
             "No button can fix this; it needs the insurer's claim process on file."
         )
 
-    tap_cards = [
-        (a["kind"] == "mark_sent" and email_card(a["claim_id"]))
-        or {"text": _action_card_text(a), "buttons": _action_buttons(a)}
-        for a in shown
-    ]
+    tap_cards, merges = [], set()
+    for a in shown:
+        card = None
+        if a["kind"] == "mark_sent":
+            card = email_card(a["claim_id"])
+        elif a["kind"] == "split_proposal":
+            if a["proposal_id"] in merges:
+                continue  # one question, though each of its charges is an action
+            merges.add(a["proposal_id"])
+            card = merge_card(a["proposal_id"])
+        tap_cards.append(card or {"text": _action_card_text(a), "buttons": _action_buttons(a)})
     if not tap_cards:
         # Everything is blocked. The notes ARE the answer, and there is nothing
         # to tap — but it still has to be said.
@@ -940,6 +1065,8 @@ def dispatch(name: str, args: str, username: str | None) -> dict:
         if not ids:
             return {"text": "Usage: /request <claim id>[,<claim id>...]", "cards": []}
         return {"text": "\n".join(pipeline.request_invoices(ids)), "cards": []}
+    if name == "fix":
+        return {"text": "", "cards": [fix_card(claim_id)]}
     if name == "chase":
         from . import vet_chase
 

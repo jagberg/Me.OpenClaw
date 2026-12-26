@@ -2178,10 +2178,10 @@ def pending_actions() -> list[dict]:
     three days without a single reminder."""
     with db.get_connection() as conn:
         open_splits = conn.execute(
-            "SELECT claim_ids FROM split_proposals WHERE status = 'open'"
+            "SELECT id, claim_ids FROM split_proposals WHERE status = 'open'"
         ).fetchall()
     open_split_claim_ids = {
-        cid for row in open_splits for cid in json.loads(row["claim_ids"] or "[]")
+        cid: row["id"] for row in open_splits for cid in json.loads(row["claim_ids"] or "[]")
     }
     unresolved_event_claim_ids = {
         entry["claim"]["id"] for entry in dashboard_lists()["needs_action"]
@@ -2210,6 +2210,7 @@ def pending_actions() -> list[dict]:
                     "expected": claim["expected"],
                     "claim_id": claim["id"],
                     "claim_ids": [claim["id"]],
+                    "proposal_id": open_split_claim_ids.get(claim["id"]),
                     "group_id": submission_group_id([claim["id"]]),
                     "draft_id": claim["draft_id"],
                     "pet_name": claim["pet_name"],

@@ -1112,7 +1112,8 @@ def unmatch(claim_id: int) -> dict:
     means a claim at `sent`/`acknowledged`/`settled` has it *refused* — which
     left the invoice destroyed and the claim stranded in its old state. Ask the
     table before destroying anything, not after."""
-    now = datetime.now(timezone.utc).isoformat()
+    from . import claim_forms
+
     with db.get_connection() as conn:
         claim = conn.execute("SELECT * FROM vet_claims WHERE id = ?", (claim_id,)).fetchone()
         if claim is None:
@@ -1126,20 +1127,28 @@ def unmatch(claim_id: int) -> dict:
                 "rejected now without stranding the submission. Correct it on the dashboard instead.",
             }
         rejected = json.loads(claim["rejected_email_ids"]) if claim["rejected_email_ids"] else []
-        if claim["matched_email_id"] not in rejected:
-            rejected.append(claim["matched_email_id"])
-        conn.execute(
-            "UPDATE vet_claims SET matched_email_id = NULL, invoice_data = NULL, "
-            "invoice_file_path = NULL, flag = NULL, rejected_email_ids = ?, "
-            "telegram_notified_status = NULL, telegram_notified_flag = NULL, updated_at = ? WHERE id = ?",
-            (json.dumps(rejected), now, claim_id),
-        )
+    if claim["matched_email_id"] not in rejected:
+        rejected.append(claim["matched_email_id"])
+    changed = claim_forms.change_unsent_claim(
+        claim_id,
+        "the wrong invoice",
+        matched_email_id=None,
+        invoice_data=None,
+        invoice_file_path=None,
+        flag=None,
+        rejected_email_ids=json.dumps(rejected),
+        telegram_notified_status=None,
+        telegram_notified_flag=None,
+    )
+    if not changed["ok"]:
+        return changed
     claim_status.apply_event(
         claim_id, "unmatched", {"rejected_email_id": claim["matched_email_id"]}
     )
     return {
         "ok": True,
-        "message": f"Claim #{claim_id}: wrong invoice rejected — re-searching Gmail for the right one.",
+        "message": f"Claim #{claim_id}: wrong invoice rejected — re-searching Gmail for the right one."
+        f"{changed['note']}",
     }
 
 

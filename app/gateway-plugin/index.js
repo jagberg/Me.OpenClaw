@@ -88,6 +88,8 @@ const COMMANDS = [
   // `/chase <claim>` shows where a vet request stands; `/chase <claim> send`
   // is that card's button (ADR-0035).
   { name: "chase", description: "Follow up a missing invoice with the vet" },
+  // Bare `/fix` picks a claim; `/fix <claim>` offers what can be corrected.
+  { name: "fix", description: "Correct a claim's invoice, pet or condition" },
 ];
 
 async function callApp(route, body, correlationId) {
@@ -131,6 +133,7 @@ function correlationId(name, ctx) {
 const MENU = [
   { command: "actions", description: "📋 Claims: what needs you now" },
   { command: "history", description: "📋 Claims: the last 12 months" },
+  { command: "fix", description: "📋 Claims: wrong invoice, pet or condition" },
   { command: "chase", description: "🩺 Vets: follow up a missing invoice" },
   { command: "vetemail", description: "🩺 Vets: save an email, /vetemail <claim id> <email>" },
   { command: "upload_tx", description: "🏦 Bank: import the CSV you just sent" },

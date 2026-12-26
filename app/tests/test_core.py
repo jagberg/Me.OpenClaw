@@ -11756,7 +11756,7 @@ def test_the_menu_is_short_and_every_entry_works_when_tapped():
         encoding="utf-8"
     )
     menu = re.findall(r'command: "(\w+)"', src.split("const MENU = [")[1].split("];")[0])
-    assert menu == ["actions", "history", "chase", "vetemail", "upload_tx"], menu
+    assert menu == ["actions", "history", "fix", "chase", "vetemail", "upload_tx"], menu
     assert set(menu) <= set(re.findall(r'name: "(\w+)"', src)), "a menu entry nobody registers"
 
     _fresh_db()
@@ -11768,6 +11768,120 @@ def test_the_menu_is_short_and_every_entry_works_when_tapped():
     picked = [b["command"] for b in card["buttons"]]
     assert len(picked) == 8 and "Newest 8 of 10" in card["text"], card
     assert set(picked) <= {f"/chase {i}" for i in ids}, picked
+
+
+def test_fix_offers_what_no_other_card_does_for_an_unsent_claim():
+    """2026-12-23, #9 and #10: one $580.74 invoice sat on two charges of $3,147
+    and $2,310, and no card offered to reject it, because the insurer's flag had
+    replaced the one that carries the Wrong invoice button."""
+    _fresh_db()
+    assert "already with Petcover" in commands_dispatch("fix", "")["cards"][0]["text"]
+    days = _flow_days(30, 20, 10)
+    with db.get_connection() as conn:
+        pets = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM pets")}
+        wrong, bare, sent = (
+            _insert_matched_claim(conn, f"FIX VET {d}", -3147.0, d, pet_id=pets["Echo"])
+            for d in days
+        )
+        conn.execute(
+            "UPDATE vet_claims SET matched_email_id = 'm1', invoice_data = ?, "
+            "flag = 'Bow Wow Insurance claim process not yet defined' WHERE id = ?",
+            (json.dumps({"date": days[0], "amount": 580.74, "items": []}), wrong),
+        )
+        conn.execute(
+            "UPDATE vet_claims SET status = 'pending_match', matched_email_id = NULL, "
+            "invoice_data = NULL, pet_id = NULL WHERE id = ?",
+            (bare,),
+        )
+        conn.execute("UPDATE vet_claims SET status = 'sent' WHERE id = ?", (sent,))
+
+    def taps(args):
+        card = commands_dispatch("fix", args)["cards"][0]
+        return card["text"], [b["command"] for b in card["buttons"]]
+
+    assert taps("")[1] == [f"/fix {bare}", f"/fix {wrong}"], "newest first, nothing already sent"
+    text, commands_shown = taps(str(wrong))
+    assert "$3,147.00" in text and "$580.74" in text, text
+    names = db.list_pet_names()  # another test leaves a third pet behind
+    others = [f"/pet {wrong} {n}" for n in names if n != "Echo"]
+    assert commands_shown == [f"/unmatch {wrong}", *others, f"/mark {wrong}"], commands_shown
+    assert taps(str(bare))[1] == [*(f"/pet {bare} {n}" for n in names), f"/mark {bare}"]
+    assert taps(str(sent))[1] == [] and "sent" in taps(str(sent))[0]
+    assert taps("999999")[1] == []
+
+    commands_dispatch("unmatch", str(wrong))
+    row = _matched_row(wrong)
+    assert (row["status"], row["invoice_data"]) == ("pending_match", None), dict(row)
+    assert json.loads(row["rejected_email_ids"]) == ["m1"]
+
+
+def test_fixing_a_drafted_claim_takes_back_its_petcover_email():
+    """The draft states the pet and the invoice, so changing either must not
+    leave it sendable. No deletion, no change; the claims it shared are redone."""
+    _fresh_db()
+    original = claim_forms.discard_claim_draft
+    deleted = []
+
+    def gmail_down(message_id):
+        raise RuntimeError("Gmail API down")
+
+    try:
+        for command, args in (("pet", "{} Echo"), ("unmatch", "{}")):
+            with db.get_connection() as conn:
+                conn.execute("DELETE FROM vet_claims")
+                conn.execute("DELETE FROM bank_transactions")
+                aari = conn.execute("SELECT id FROM pets WHERE name = 'Aari'").fetchone()["id"]
+                target, sibling = (
+                    _insert_matched_claim(
+                        conn, "DRAFT VET", -50.0, d, pet_id=aari, condition="Arthritis"
+                    )
+                    for d in _flow_days(12, 10)
+                )
+                conn.execute(
+                    "UPDATE vet_claims SET status = 'drafted', draft_id = 'old', "
+                    "matched_email_id = 'm1'"
+                )
+            before = dict(_matched_row(target))
+            claim_forms.discard_claim_draft = gmail_down
+            assert "not changed" in commands_dispatch(command, args.format(target))["text"]
+            assert dict(_matched_row(target)) == before
+
+            claim_forms.discard_claim_draft = deleted.append
+            out = commands_dispatch(command, args.format(target))["text"]
+            assert "is deleted" in out and deleted.pop() == "old" and not deleted, out
+            row, other = _matched_row(target), _matched_row(sibling)
+            assert (other["status"], other["draft_id"]) == ("matched", None), dict(other)
+            assert row["draft_id"] is None
+            if command == "pet":
+                assert row["status"] == "matched" and row["pet_id"] != aari
+                commands_dispatch(command, args.format(target))  # same pet again
+                assert not deleted
+            else:
+                assert row["status"] == "pending_match" and row["invoice_data"] is None
+    finally:
+        claim_forms.discard_claim_draft = original
+
+
+def test_a_merge_question_can_be_answered_from_actions():
+    """/actions listed an open merge once per charge, with no button on either."""
+    from openclaw import commands
+
+    _fresh_db()
+    day = _flow_days(40)[0]
+    with db.get_connection() as conn:
+        ids = [_insert_pending_claim(conn, "MERGE VET", a, day) for a in (-551.06, -1970.40)]
+        conn.execute("UPDATE bank_transactions SET vet_flag = 1")
+        pid = conn.execute(
+            "INSERT INTO split_proposals (email_id, invoice_json, claim_ids, created_at) "
+            "VALUES ('m1', ?, ?, ?)",
+            (json.dumps({"date": day, "amount": 2521.46}), json.dumps(ids), day),
+        ).lastrowid
+    cards = [c for c in commands.actions_cards() if c["buttons"]]
+    assert len(cards) == 1, cards
+    assert [b["command"] for b in cards[0]["buttons"]] == [f"/merge {pid}", f"/reject {pid}"]
+    assert "$2521.46" in cards[0]["text"]
+    commands_dispatch("reject", str(pid))
+    assert not any("/merge" in b["command"] for c in commands.actions_cards() for b in c["buttons"])
 
 
 def test_chasing_a_vet_goes_by_what_gmail_really_sent():

@@ -33,4 +33,5 @@ BUTTON_COMMANDS = (
     "request",
     "submit",
     "chase",
+    "fix",
 )

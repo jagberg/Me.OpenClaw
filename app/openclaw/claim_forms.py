@@ -755,6 +755,64 @@ def process_claim_batch(claim_ids: list[int], continuation: bool | None = True) 
         claim_status.apply_event(c["id"], "drafted", {"draft_id": draft_message_id})
 
 
+def _claims_in_draft(claim) -> list[int]:
+    """Every claim in the same unsent Petcover email, or [] when not drafted."""
+    if claim["status"] != "drafted":
+        return []
+    with db.get_connection() as conn:
+        return [
+            r["id"]
+            for r in conn.execute(
+                "SELECT vc.id FROM vet_claims vc JOIN bank_transactions bt "
+                "ON bt.id = vc.transaction_id WHERE vc.status = 'drafted' "
+                "AND (vc.draft_id = ? OR vc.id = ?) ORDER BY bt.date, vc.id",
+                (claim["draft_id"], claim["id"]),
+            )
+        ]
+
+
+def change_unsent_claim(claim_id: int, stale: str, **columns) -> dict:
+    """Write `columns` on a claim. If its Petcover email is already drafted, that
+    draft now says something wrong (`stale`), so it is deleted first and every
+    claim it held goes back to 'matched' for a new one. If it cannot be deleted
+    nothing changes: the claim and its draft must keep agreeing."""
+    from . import claim_status  # local: claim_status imports this module
+
+    with db.get_connection() as conn:
+        claim = conn.execute("SELECT * FROM vet_claims WHERE id = ?", (claim_id,)).fetchone()
+    released, note = _claims_in_draft(claim), ""
+    if released:
+        try:
+            discard_claim_draft(claim["draft_id"])
+            note = f"\n🗑️ The draft with {stale} is deleted."
+        except ClaimFillError:
+            note = (
+                "\n⚠️ I couldn't find the old draft in Gmail. If it is still there, delete it. "
+                "If you already sent it, do not send the new one."
+            )
+        except Exception as exc:  # noqa: BLE001 — reported, never a half-made change
+            logger.exception("claim %s: old draft could not be deleted", claim_id)
+            return {
+                "ok": False,
+                "message": f"Claim #{claim_id} not changed: its Gmail draft with {stale} "
+                f"could not be deleted ({exc}).",
+            }
+    sets = ", ".join(f"{name} = ?" for name in columns)
+    with db.get_connection() as conn:
+        conn.execute(
+            f"UPDATE vet_claims SET {sets}, updated_at = ? WHERE id = ?",
+            (*columns.values(), datetime.now(timezone.utc).isoformat(), claim_id),
+        )
+        conn.executemany(
+            "UPDATE vet_claims SET claim_file_path = NULL, draft_id = NULL, reviewed_at = NULL "
+            "WHERE id = ?",
+            [(i,) for i in released],
+        )
+    for i in released:
+        claim_status.apply_event(i, "matched", {"redraft": f"#{claim_id} changed: not {stale}"})
+    return {"ok": True, "note": note}
+
+
 def set_condition_text(claim_id: int, condition_text: str) -> dict:
     """Shared update path for condition text — used by the dashboard route and
     the Telegram /mark command so both stay identical.
@@ -762,23 +820,11 @@ def set_condition_text(claim_id: int, condition_text: str) -> dict:
     On a drafted claim the Gmail draft carries the old condition, so it is
     deleted and rebuilt with every claim it held. Until 2026-12-23 only the
     database changed, and the reply still said to check and send the draft."""
-    from . import claim_status  # local: claim_status imports this module
-
     with db.get_connection() as conn:
         claim = conn.execute("SELECT * FROM vet_claims WHERE id = ?", (claim_id,)).fetchone()
-        if claim is None:
-            return {"ok": False, "message": f"No claim #{claim_id} found."}
-        redraft = []
-        if claim["status"] == "drafted":
-            redraft = [
-                r["id"]
-                for r in conn.execute(
-                    "SELECT vc.id FROM vet_claims vc JOIN bank_transactions bt "
-                    "ON bt.id = vc.transaction_id WHERE vc.status = 'drafted' "
-                    "AND (vc.draft_id = ? OR vc.id = ?) ORDER BY bt.date, vc.id",
-                    (claim["draft_id"], claim_id),
-                )
-            ]
+    if claim is None:
+        return {"ok": False, "message": f"No claim #{claim_id} found."}
+    redraft = _claims_in_draft(claim)
     if (
         redraft
         and claim["condition_text"] == condition_text
@@ -789,39 +835,10 @@ def set_condition_text(claim_id: int, condition_text: str) -> dict:
             "message": f"Claim #{claim_id} is already drafted for: {condition_text}",
         }
 
-    draft_note = ""
-    if redraft:
-        # Deleted before anything else changes: a failure here leaves the claim
-        # and its draft agreeing with each other.
-        try:
-            discard_claim_draft(claim["draft_id"])
-            draft_note = "\n🗑️ The draft with the old condition is deleted."
-        except ClaimFillError:
-            draft_note = (
-                "\n⚠️ I couldn't find the old draft in Gmail. If it is still there, delete it. "
-                "If you already sent it, do not send the new one."
-            )
-        except Exception as exc:  # noqa: BLE001 — reported, never a half-made change
-            logger.exception("claim %s: old draft could not be deleted", claim_id)
-            return {
-                "ok": False,
-                "message": f"Claim #{claim_id} not changed: its Gmail draft still says "
-                f"“{claim['condition_text']}” and could not be deleted ({exc}).",
-            }
-
-    now = datetime.now(timezone.utc).isoformat()
-    with db.get_connection() as conn:
-        conn.execute(
-            "UPDATE vet_claims SET condition_text = ?, updated_at = ? WHERE id = ?",
-            (condition_text, now, claim_id),
-        )
-        conn.executemany(
-            "UPDATE vet_claims SET claim_file_path = NULL, draft_id = NULL, reviewed_at = NULL "
-            "WHERE id = ?",
-            [(i,) for i in redraft],
-        )
-    for i in redraft:
-        claim_status.apply_event(i, "matched", {"redraft": f"condition of #{claim_id} changed"})
+    changed = change_unsent_claim(claim_id, "the old condition", condition_text=condition_text)
+    if not changed["ok"]:
+        return changed
+    draft_note = changed["note"]
     if len(redraft) > 1:
         process_claim_batch(redraft)
     else:
@@ -846,7 +863,8 @@ def set_condition_text(claim_id: int, condition_text: str) -> dict:
 
 def assign_pet(claim_id: int, pet_id: int) -> dict:
     """Shared update path for pet assignment — used by the dashboard route and
-    the Telegram /pet command so both stay identical."""
+    the Telegram /pet command so both stay identical. A drafted claim's email
+    names the old pet, so it is redone; the tick drafts the new one."""
     with db.get_connection() as conn:
         claim = conn.execute("SELECT * FROM vet_claims WHERE id = ?", (claim_id,)).fetchone()
         if claim is None:
@@ -854,11 +872,13 @@ def assign_pet(claim_id: int, pet_id: int) -> dict:
         pet = conn.execute("SELECT * FROM pets WHERE id = ?", (pet_id,)).fetchone()
         if pet is None:
             return {"ok": False, "message": f"No pet #{pet_id} found."}
-        conn.execute(
-            "UPDATE vet_claims SET pet_id = ?, updated_at = ? WHERE id = ?",
-            (pet_id, datetime.now(timezone.utc).isoformat(), claim_id),
-        )
-    return {"ok": True, "message": f"✅ Claim #{claim_id} assigned to {pet['name']}."}
+    note = ""
+    if claim["pet_id"] != pet_id:
+        changed = change_unsent_claim(claim_id, "the wrong pet", pet_id=pet_id)
+        if not changed["ok"]:
+            return changed
+        note = changed["note"]
+    return {"ok": True, "message": f"✅ Claim #{claim_id} assigned to {pet['name']}.{note}"}
 
 
 # Pre-submission only. Anything later is already with the insurer, where a
